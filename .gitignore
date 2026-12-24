@@ -1,6 +1,8 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+build/
+dist/
 tor-data/
 tor-download/
 tor/

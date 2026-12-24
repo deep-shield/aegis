@@ -113,6 +113,26 @@ The test opens `api.ipify.org` and checks the Tor IP and WebRTC blocking.
 Offscreen GPU/Skia messages on Windows may appear,
 but they are not Python errors.
 
+## Windows executable build
+
+The PyInstaller spec bundles the English UI, application icon, and avatars.
+Build from the repository root:
+
+```bat
+python -m pip install pyinstaller
+python -m PyInstaller --noconfirm --clean Aegis.spec
+```
+
+The result is `dist/Aegis/Aegis.exe` plus its required DLL and data files.
+Keep the whole `dist/Aegis` directory together; this is not a one-file executable.
+
+To use the bundled Tor, copy the official Tor Expert Bundle into
+`dist/Aegis/tor/` before launching. The executable does not embed Tor.
+
+For a trusted release, sign the executable with a certificate approved by
+your Windows Device Guard/Application Control policy. A local or self-signed
+certificate may still be blocked; do not disable SAC/WDAC to work around it.
+
 ## Limitations
 
 - Tor does not provide absolute anonymity.
@@ -131,6 +151,7 @@ ui_home.py           premium home page
 test_aegis.py        unit tests
 tor_ip_test.py       Tor network smoke test
 START.bat            Windows launcher
+Aegis.spec           PyInstaller build configuration
 avatar.png           splash-screen avatar
 avatar-home.png      smaller home-page avatar
 aegis.ico            application icon
