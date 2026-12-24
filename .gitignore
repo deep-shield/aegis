@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+tor-data/
+tor-download/
+tor/
+cache/
+session-data/
+config.ini
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,3 @@
+# Aegis blocklist
+# Auto-updated from OpenPhish via HTTPS/Tor.
+# One domain per line.
