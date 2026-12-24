@@ -39,7 +39,7 @@ def home_html():
         '<a class="tile" href="%s">%s</a>' % (url, name)
         for name, url in HOME_LINKS)
     avatar = _avatar_html()
-    _HOME_HTML_CACHE = r"""<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">
+    _HOME_HTML_CACHE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <style>
     * { box-sizing:border-box; }
@@ -75,14 +75,14 @@ def home_html():
     </style></head><body><main>
     <header class="hero">%s<div class="hero-text">
       <h1>Aegis <span>Browser</span></h1>
-      <div class="sub">Приватный браузер с Tor и дополнительной защитой.</div></div></header>
+      <div class="sub">A private browser with Tor and additional protection.</div></div></header>
     <form action="https://duckduckgo.com/" method="get" id="searchForm">
-      <input type="search" name="q" id="searchInput" placeholder="Поиск или адрес сайта"
-             aria-label="Поиск или адрес сайта" required>
-      <button type="submit">Открыть</button>
+      <input type="search" name="q" id="searchInput" placeholder="Search or enter a site address"
+             aria-label="Search or enter a site address" required>
+      <button type="submit">Open</button>
     </form>
     <div class="grid">%s</div>
-    <p class="note">Поиск — DuckDuckGo. Переводчик доступен через кнопку «Перевод».</p>
+    <p class="note">Search with DuckDuckGo. Translation is available via the Translate button.</p>
     </main>
     <script>
     (function () {

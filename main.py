@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""Aegis — свой безопасный браузер. Python + PyQt6 + QtWebEngine.
-Без exe. Защита: трекеры, вредоносные/фишинговые сайты, HTTPS-only,
-строгий режим без JavaScript. ИИ-ассистент: локальный Ollama или Gemini/DeepSeek API.
+"""Aegis — your own secure browser. Python + PyQt6 + QtWebEngine.
+No exe required. Protection: trackers, malicious/phishing sites, HTTPS-only,
+strict mode without JavaScript. AI assistant: local Ollama or Gemini/DeepSeek API.
 """
 import os
 import sys
@@ -174,7 +174,7 @@ class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
 
 
 class SessionSandbox:
-    """Лёгкий дополнительный слой: Job Object с лимитами процессов и памяти."""
+    """Lightweight additional layer: Job Object with process and memory limits."""
     def __init__(self, max_processes=64, process_memory_mb=2048, job_memory_mb=4096):
         self.handle = None
         self.active = False
@@ -187,7 +187,7 @@ class SessionSandbox:
         if self.active:
             return True
         if os.name != "nt":
-            self.error = "Job Object доступен только в Windows"
+            self.error = "Job Object is available only on Windows"
             return False
         kernel32 = None
         handle = None
@@ -239,12 +239,12 @@ class SessionSandbox:
 
 
 class TorManager:
-    """Запускает встроенный tor.exe и ждёт Bootstrap 100%."""
+    """Starts the bundled tor.exe and waits for Bootstrap 100%."""
     def __init__(self, port=None):
         self.port = str(port or TOR_SOCKS_PORT)
         self.process = None
         self.ready = False
-        self.status = "выкл"
+        self.status = "off"
         self.progress = 0
         self.error = ""
         self._ready = threading.Event()
@@ -254,13 +254,13 @@ class TorManager:
     def start(self):
         if tor_port_open(self.port):
             self.ready = True
-            self.status = "уже запущен"
+            self.status = "already running"
             self._ready.set()
             return True
         exe = find_tor_exe()
         if not exe:
-            self.error = "tor.exe не найден"
-            self.status = "не найден"
+            self.error = "tor.exe not found"
+            self.status = "not found"
             return False
         data_dir = os.path.join(BASE, "tor-data")
         os.makedirs(data_dir, exist_ok=True)
@@ -279,10 +279,10 @@ class TorManager:
                 creationflags=creationflags)
         except Exception as exc:
             self.error = str(exc)
-            self.status = "ошибка запуска"
+            self.status = "startup error"
             return False
         self._started_by_us = True
-        self.status = "запуск"
+        self.status = "starting"
         threading.Thread(target=self._read_output, daemon=True).start()
         return True
 
@@ -299,18 +299,18 @@ class TorManager:
                         self.progress = int(percent)
                     except (ValueError, IndexError):
                         pass
-                    self.status = "загрузка %d%%" % self.progress
+                    self.status = "loading %d%%" % self.progress
                     if "Bootstrapped 100%" in line:
                         self.progress = 100
                         self.ready = True
-                        self.status = "готов"
+                        self.status = "ready"
                         self._ready.set()
         except Exception:
             pass
         finally:
             if self.process and self.process.poll() is not None and not self.ready:
-                self.error = "Tor завершился с кодом %s" % self.process.returncode
-                self.status = "ошибка"
+                self.error = "Tor exited with code %s" % self.process.returncode
+                self.status = "error"
                 self._ready.set()
 
     def wait_ready(self, timeout=90):
@@ -335,7 +335,7 @@ class TorManager:
                 self.process.wait(timeout=5)
             except Exception:
                 pass
-        self.status = "выкл"
+        self.status = "off"
 
 from PyQt6.QtCore import Qt, QUrl, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont, QIcon, QPixmap, QColor
@@ -348,7 +348,7 @@ from PyQt6.QtWebEngineCore import (QWebEngineProfile, QWebEnginePage,
                                    QWebEngineUrlRequestInterceptor, QWebEngineSettings,
                                    QWebEngineScript)
 
-# ---------------- БЛОК-ЛИСТЫ ----------------
+# ---------------- BLOCKLISTS ----------------
 TRACKER_HOSTS = {
     "doubleclick.net", "googlesyndication.com", "googleadservices.com",
     "google-analytics.com", "googletagmanager.com", "scorecardresearch.com",
@@ -362,7 +362,7 @@ TRACKER_HOSTS = {
 }
 
 SEARCH_URL = "https://duckduckgo.com/?q=%s"
-HOME_TITLE = "Новая вкладка"
+HOME_TITLE = "New Tab"
 
 FAVORITES = [
     ("VirusTotal", "https://www.virustotal.com/", "🔍"),
@@ -475,12 +475,12 @@ class Blocker(QWebEngineUrlRequestInterceptor):
             info.redirect(https_url(url, True))
 
 
-# ---------------- ИИ-АССИСТЕНТ ----------------
+# ---------------- AI ASSISTANT ----------------
 def ask_ai(question: str) -> str:
     provider = AI_PROVIDER
     if TOR_ENABLED and provider != "ollama":
-        return ("В Tor-режиме удалённый AI отключён, чтобы не раскрывать IP. "
-                "Используй локальный Ollama или временно выключи Tor в настройках.")
+        return ("In Tor mode, remote AI is disabled to avoid exposing your IP. "
+                "Use local Ollama or temporarily disable Tor in Settings.")
     try:
         if provider == "ollama":
             body = json.dumps({"model": AI_MODEL, "stream": False,
@@ -491,7 +491,7 @@ def ask_ai(question: str) -> str:
                 return json.loads(r.read().decode("utf-8"))["message"]["content"]
         if provider == "gemini":
             if not AI_API_KEY:
-                return "Не задан API-ключ Gemini в config.ini [ai] api_key"
+                return "Gemini API key is not set in config.ini [ai] api_key"
             url = ("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s"
                    % (AI_GEMINI_MODEL, AI_API_KEY))
             body = json.dumps({"contents": [{"parts": [{"text": question}]}]}).encode("utf-8")
@@ -502,7 +502,7 @@ def ask_ai(question: str) -> str:
             return data["candidates"][0]["content"]["parts"][0]["text"]
         if provider == "deepseek":
             if not AI_API_KEY:
-                return "Не задан API-ключ DeepSeek в config.ini [ai] api_key"
+                return "DeepSeek API key is not set in config.ini [ai] api_key"
             body = json.dumps({"model": AI_DEEPSEEK_MODEL,
                                "messages": [{"role": "user", "content": question}]}).encode("utf-8")
             req = urllib.request.Request("https://api.deepseek.com/chat/completions", data=body,
@@ -511,18 +511,18 @@ def ask_ai(question: str) -> str:
             with urllib.request.urlopen(req, timeout=60) as r:
                 data = json.loads(r.read().decode("utf-8"))
             return data["choices"][0]["message"]["content"]
-        return "Неизвестный AI-провайдер: %s" % provider
+        return "Unknown AI provider: %s" % provider
     except Exception as e:
-        return "Ошибка AI: %s" % e
+        return "AI error: %s" % e
 
 
 def google_translate_url(text: str, target_lang: str = "ru") -> str:
-    """URL официального Google Translate с предзаполненным текстом."""
+    """URL of the official Google Translate page with prefilled text."""
     return ("https://translate.google.com/?sl=auto&tl=%s&text=%s&op=translate"
             % (target_lang, urllib.parse.quote(text)))
 
 
-# ---------------- СТРАНИЦЫ ----------------
+# ---------------- PAGES ----------------
 from ui_home import home_html
 
 
@@ -535,14 +535,14 @@ def dangerous_html(url: str) -> str:
     p { color:#C8A8A8; max-width:560px; line-height:1.6; }
     code { color:#E6C46B; }
     </style></head><body>
-    <h1>Aegis: сайт заблокирован</h1>
-    <p>Адрес: <code>%s</code></p>
-    <p>Домен находится в листе вредоносных или фишинговых сайтов.
-       Aegis заблокировал загрузку, чтобы защитить тебя.</p>
+    <h1>Aegis: site blocked</h1>
+    <p>Address: <code>%s</code></p>
+    <p>This domain is listed as malicious or phishing.
+       Aegis blocked the load to protect you.</p>
     </body></html>""" % url
 
 
-# ---------------- ВКЛАДКА ----------------
+# ---------------- TABS ----------------
 class Tab(QWebEngineView):
     def __init__(self, profile, private=False, parent=None):
         super().__init__(parent)
@@ -598,29 +598,29 @@ class Tab(QWebEngineView):
         super().load(url)
 
 
-# ---------------- ИИ-ДИАЛОГ ----------------
+# ---------------- AI DIALOG ----------------
 class AiDialog(QDialog):
     answer_ready = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("AI-ассистент Aegis")
+        self.setWindowTitle("Aegis AI Assistant")
         self.resize(520, 420)
         lay = QVBoxLayout(self)
         if AI_PROVIDER == "ollama":
-            note = "Локальный Ollama (%s) — вопросы не покидают ПК" % AI_MODEL
+            note = "Local Ollama (%s) — questions stay on your PC" % AI_MODEL
         else:
-            note = "Внимание: вопросы отправляются на серверы %s" % AI_PROVIDER
+            note = "Warning: questions are sent to %s servers" % AI_PROVIDER
         lay.addWidget(QLabel(note))
         self.log = QTextEdit()
         self.log.setReadOnly(True)
         lay.addWidget(self.log, 1)
         row = QHBoxLayout()
         self.input = QLineEdit()
-        self.input.setPlaceholderText("Задай вопрос AI…")
+        self.input.setPlaceholderText("Ask the AI a question…")
         self.input.returnPressed.connect(self.send)
         row.addWidget(self.input, 1)
-        self.send_b = QPushButton("Отправить")
+        self.send_b = QPushButton("Send")
         self.send_b.clicked.connect(self.send)
         row.addWidget(self.send_b)
         lay.addLayout(row)
@@ -634,7 +634,7 @@ class AiDialog(QDialog):
         if not q:
             return
         self.input.clear()
-        self._append("Ты", q)
+        self._append("You", q)
         self.send_b.setEnabled(False)
 
         def work():
@@ -651,29 +651,29 @@ class AiDialog(QDialog):
 class TranslatorDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Переводчик Google")
+        self.setWindowTitle("Google Translate")
         self.resize(560, 360)
         lay = QVBoxLayout(self)
-        note = QLabel("Текст откроется в официальном Google Translate. "
-                      "При включённом Tor запрос идёт через Tor.")
+        note = QLabel("The text will open in the official Google Translate. "
+                      "When Tor is enabled, the request goes through Tor.")
         note.setWordWrap(True)
         lay.addWidget(note)
         self.source = QTextEdit()
-        self.source.setPlaceholderText("Вставь текст для перевода…")
+        self.source.setPlaceholderText("Paste text to translate…")
         lay.addWidget(self.source, 1)
         row = QHBoxLayout()
-        row.addWidget(QLabel("Язык:"))
+        row.addWidget(QLabel("Language:"))
         self.target = QComboBox()
-        for label, code in (("Русский", "ru"), ("Английский", "en"),
-                            ("Немецкий", "de"), ("Французский", "fr"),
-                            ("Испанский", "es"), ("Украинский", "uk")):
+        for label, code in (("Russian", "ru"), ("English", "en"),
+                            ("German", "de"), ("French", "fr"),
+                            ("Spanish", "es"), ("Ukrainian", "uk")):
             self.target.addItem(label, code)
         row.addWidget(self.target)
-        self.translate_b = QPushButton("Открыть Google Translate")
+        self.translate_b = QPushButton("Open Google Translate")
         self.translate_b.clicked.connect(self.translate)
         row.addWidget(self.translate_b)
         lay.addLayout(row)
-        hint = QLabel("Google Translate откроется в новой вкладке Aegis.")
+        hint = QLabel("Google Translate will open in a new Aegis tab.")
         hint.setWordWrap(True)
         lay.addWidget(hint)
 
@@ -692,11 +692,11 @@ class TranslatorDialog(QDialog):
         self.close()
 
 
-# ---------------- НАСТРОЙКИ ----------------
+# ---------------- SETTINGS ----------------
 class SettingsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Настройки Aegis")
+        self.setWindowTitle("Aegis Settings")
         self.setFixedWidth(460)
         lay = QFormLayout(self)
 
@@ -707,25 +707,25 @@ class SettingsDialog(QDialog):
         self.proxy_host.setPlaceholderText("127.0.0.1")
         self.proxy_port = QLineEdit(PROXY_PORT)
         self.proxy_port.setPlaceholderText("9050 (Tor) / 8080")
-        self.spoof = QCheckBox("Подмена User-Agent (частичная защита fingerprint)")
+        self.spoof = QCheckBox("User-Agent spoofing (partial fingerprint protection)")
         self.spoof.setChecked(SPOOF_UA)
-        self.strict_mode = QCheckBox("Строгая безопасность: HTTPS-only, WebRTC, геолокация, камера, микрофон, уведомления")
+        self.strict_mode = QCheckBox("Strict security: HTTPS-only, WebRTC, geolocation, camera, microphone, notifications")
         self.strict_mode.setChecked(STRICT_SECURITY)
-        self.https_only = QCheckBox("HTTPS-only: принудительный TLS для всего трафика")
+        self.https_only = QCheckBox("HTTPS-only: enforce TLS for all traffic")
         self.https_only.setChecked(HTTPS_ONLY)
-        self.strict_js = QCheckBox("Строгий режим: запретить JavaScript (защита от drive-by)")
+        self.strict_js = QCheckBox("Strict mode: block JavaScript (drive-by protection)")
         self.strict_js.setChecked(STRICT_JS)
-        self.auto_blocklist = QCheckBox("Автообновление блок-листа (без подписи источника — на свой риск)")
+        self.auto_blocklist = QCheckBox("Automatic blocklist updates (no source signature — at your own risk)")
         self.auto_blocklist.setChecked(AUTO_BLOCKLIST)
-        self.tor_enabled = QCheckBox("Tor-режим: автоматически запускать Tor и скрывать IP")
+        self.tor_enabled = QCheckBox("Tor mode: automatically start Tor and hide your IP")
         self.tor_enabled.setChecked(TOR_ENABLED)
-        self.tor_protect = QCheckBox("Tor: блокировать DNS- и WebRTC-утечки")
+        self.tor_protect = QCheckBox("Tor: block DNS and WebRTC leaks")
         self.tor_protect.setChecked(TOR_PROTECT)
-        self.wipe_on_close = QCheckBox("При закрытии удалять вкладки, cookies, кэш и историю")
+        self.wipe_on_close = QCheckBox("On close, delete tabs, cookies, cache, and history")
         self.wipe_on_close.setChecked(WIPE_ON_CLOSE)
-        self.fast_mode = QCheckBox("Быстрый режим: не загружать изображения, иконки и плагины")
+        self.fast_mode = QCheckBox("Fast mode: do not load images, icons, or plugins")
         self.fast_mode.setChecked(FAST_MODE)
-        self.sandbox_enabled = QCheckBox("Лёгкая sandbox для всей сессии: лимиты процессов и памяти")
+        self.sandbox_enabled = QCheckBox("Lightweight session sandbox: process and memory limits")
         self.sandbox_enabled.setChecked(SANDBOX_ENABLED)
         self.strict_mode.toggled.connect(self._sync_strict_mode)
         self._sync_strict_mode(self.strict_mode.isChecked())
@@ -735,13 +735,13 @@ class SettingsDialog(QDialog):
         self.ai_provider.setCurrentText(AI_PROVIDER)
         self.ai_key = QLineEdit(AI_API_KEY)
         self.ai_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.ai_key.setPlaceholderText("API-ключ (только для gemini/deepseek)")
+        self.ai_key.setPlaceholderText("API key (Gemini/DeepSeek only)")
         self.ai_model = QLineEdit(AI_MODEL)
-        self.ai_model.setPlaceholderText("Ollama model, например qwen2.5:1.5b")
+        self.ai_model.setPlaceholderText("Ollama model, for example qwen2.5:1.5b")
 
-        lay.addRow("Прокси/Tor:", self.proxy_type)
-        lay.addRow("Хост:", self.proxy_host)
-        lay.addRow("Порт:", self.proxy_port)
+        lay.addRow("Proxy/Tor:", self.proxy_type)
+        lay.addRow("Host:", self.proxy_host)
+        lay.addRow("Port:", self.proxy_port)
         lay.addRow("", self.spoof)
         lay.addRow("", self.strict_mode)
         lay.addRow("", self.https_only)
@@ -752,15 +752,15 @@ class SettingsDialog(QDialog):
         lay.addRow("", self.wipe_on_close)
         lay.addRow("", self.fast_mode)
         lay.addRow("", self.sandbox_enabled)
-        lay.addRow("AI-провайдер:", self.ai_provider)
-        lay.addRow("AI API-ключ:", self.ai_key)
-        lay.addRow("Ollama модель:", self.ai_model)
-        note = QLabel("Tor: встроенный tor.exe, SOCKS5 127.0.0.1:9050. Настройки применяются после перезапуска.\n"
-                      "При включённом Tor веб-трафик идёт через Tor; удалённый AI отключается для защиты IP.\n"
-                      "Быстрый режим использует локальный кэш до 50 МБ и отключает лишние изображения.\n"
-                      "Sandbox: Job Object ограничивает процессы и память, но не изолирует файлы, реестр и сеть полностью.\n"
-                      "Строгая безопасность включает HTTPS-only и блокирует WebRTC, геолокацию, камеру, микрофон и уведомления.\n"
-                      "Полностью скрыть железо браузер не может. API-ключ хранится локально в config.ini.")
+        lay.addRow("AI provider:", self.ai_provider)
+        lay.addRow("AI API key:", self.ai_key)
+        lay.addRow("Ollama model:", self.ai_model)
+        note = QLabel("Tor: bundled tor.exe, SOCKS5 127.0.0.1:9050. Settings apply after restart.\n"
+                      "With Tor enabled, web traffic goes through Tor; remote AI is disabled to protect your IP.\n"
+                      "Fast mode uses a local cache up to 50 MB and disables unnecessary images.\n"
+                      "Sandbox: Job Object limits processes and memory, but does not fully isolate files, registry, or network.\n"
+                      "Strict security enables HTTPS-only and blocks WebRTC, geolocation, camera, microphone, and notifications.\n"
+                      "A browser cannot hide all hardware. The API key is stored locally in config.ini.")
         note.setWordWrap(True)
         lay.addRow(note)
 
@@ -798,7 +798,7 @@ class SettingsDialog(QDialog):
         }
 
 
-# ---------------- ГЛАВНОЕ ОКНО ----------------
+# ---------------- MAIN WINDOW ----------------
 class Browser(QMainWindow):
     blocklist_updated = pyqtSignal(str)
     tor_ready = pyqtSignal(str)
@@ -868,9 +868,9 @@ class Browser(QMainWindow):
         h.setContentsMargins(12, 6, 12, 6)
         h.setSpacing(6)
 
-        for color, tip, fn in (("#FF5F57", "Закрыть", self.close),
-                               ("#FEBC2E", "Свернуть", self.showMinimized),
-                               ("#28C840", "Развернуть", self._zoom)):
+        for color, tip, fn in (("#FF5F57", "Close", self.close),
+                               ("#FEBC2E", "Minimize", self.showMinimized),
+                               ("#28C840", "Maximize", self._zoom)):
             b = QPushButton()
             b.setFixedSize(14, 14)
             b.setToolTip(tip)
@@ -891,38 +891,38 @@ class Browser(QMainWindow):
 
         self.addr = QLineEdit()
         self.addr.setObjectName("addr")
-        self.addr.setPlaceholderText("Поиск в DuckDuckGo или адрес сайта")
+        self.addr.setPlaceholderText("Search DuckDuckGo or enter a site address")
         self.addr.returnPressed.connect(self._go)
         self.addr.setFont(QFont("Segoe UI", 10))
         h.addWidget(self.addr, 1)
 
         new_b = QPushButton("＋")
-        new_b.setToolTip("Новая вкладка (Ctrl+T)")
+        new_b.setToolTip("New Tab (Ctrl+T)")
         new_b.clicked.connect(lambda: self.new_tab())
         h.addWidget(new_b)
 
         ai_b = QPushButton("AI")
-        ai_b.setToolTip("AI-ассистент")
+        ai_b.setToolTip("AI Assistant")
         ai_b.clicked.connect(self.open_ai)
         h.addWidget(ai_b)
 
-        translator_b = QPushButton("Перевод")
-        translator_b.setToolTip("Переводчик Google Translate")
+        translator_b = QPushButton("Translate")
+        translator_b.setToolTip("Google Translate")
         translator_b.clicked.connect(self.open_translator)
         h.addWidget(translator_b)
 
         tor_b = QPushButton("Tor")
-        tor_b.setToolTip("Tor-режим: %s. Нажми для настройки" % ("вкл" if TOR_ENABLED else "выкл"))
+        tor_b.setToolTip("Tor mode: %s. Click to open settings" % ("on" if TOR_ENABLED else "off"))
         tor_b.clicked.connect(self.open_settings)
         h.addWidget(tor_b)
 
-        set_b = QPushButton("Настройки")
-        set_b.setToolTip("Настройки прокси/Tor/безопасности/AI")
+        set_b = QPushButton("Settings")
+        set_b.setToolTip("Proxy/Tor/security/AI settings")
         set_b.clicked.connect(self.open_settings)
         h.addWidget(set_b)
 
-        upd_b = QPushButton("Листы")
-        upd_b.setToolTip("Обновить лист вредоносных/фишинговых сайтов")
+        upd_b = QPushButton("Blocklists")
+        upd_b.setToolTip("Update malicious/phishing site blocklist")
         upd_b.clicked.connect(self.update_blocklist)
         h.addWidget(upd_b)
         vbox.addWidget(bar)
@@ -935,19 +935,19 @@ class Browser(QMainWindow):
         self.tabs.currentChanged.connect(self._tab_changed)
         vbox.addWidget(self.tabs, 1)
 
-        tor_text = "выкл"
+        tor_text = "off"
         if TOR_ENABLED:
-            tor_text = "подключение..."
+            tor_text = "connecting..."
         if self.sandbox:
-            sandbox_text = "вкл" if self.sandbox.active else "ошибка"
+            sandbox_text = "on" if self.sandbox.active else "error"
         else:
-            sandbox_text = "выкл"
-        self.status = QLabel("Tor: %s | трекеры: вкл | HTTPS-only: %s | JS: %s | Strict: %s | Fast: %s | Sandbox: %s" % (
+            sandbox_text = "off"
+        self.status = QLabel("Tor: %s | trackers: on | HTTPS-only: %s | JS: %s | Strict: %s | Fast: %s | Sandbox: %s" % (
             tor_text,
-            "вкл" if HTTPS_ONLY else "выкл",
-            "запрещён" if STRICT_JS else "разрешён",
-            "вкл" if STRICT_SECURITY else "выкл",
-            "вкл" if FAST_MODE else "выкл",
+            "on" if HTTPS_ONLY else "off",
+            "blocked" if STRICT_JS else "allowed",
+            "on" if STRICT_SECURITY else "off",
+            "on" if FAST_MODE else "off",
             sandbox_text))
         self.status.setStyleSheet("color:#9aa3af; padding:4px 12px; font-size:11px;")
         vbox.addWidget(self.status)
@@ -972,16 +972,16 @@ class Browser(QMainWindow):
         ok = self.tor.wait_ready(90)
         if ok:
             if self.sandbox:
-                sandbox_text = "вкл" if self.sandbox.active else "ошибка"
+                sandbox_text = "on" if self.sandbox.active else "error"
             else:
-                sandbox_text = "выкл"
-            self.tor_ready.emit("Tor: готов | трекеры: вкл | HTTPS-only: %s | Strict: %s | Fast: %s | Sandbox: %s" % (
-                "вкл" if HTTPS_ONLY else "выкл",
-                "вкл" if STRICT_SECURITY else "выкл",
-                "вкл" if FAST_MODE else "выкл",
+                sandbox_text = "off"
+            self.tor_ready.emit("Tor: ready | trackers: on | HTTPS-only: %s | Strict: %s | Fast: %s | Sandbox: %s" % (
+                "on" if HTTPS_ONLY else "off",
+                "on" if STRICT_SECURITY else "off",
+                "on" if FAST_MODE else "off",
                 sandbox_text))
         else:
-            self.tor_ready.emit("Tor: не запущен. Прямое подключение заблокировано; см. настройки")
+            self.tor_ready.emit("Tor: not started. Direct connection is blocked; see Settings")
 
     def _on_tor_ready(self, message):
         self.status.setText(message)
@@ -1098,7 +1098,7 @@ class Browser(QMainWindow):
     def _loading(self, tab):
         i = self.tabs.indexOf(tab)
         if i >= 0:
-            self.tabs.setTabText(i, "Загрузка: " + (tab.title()[:20] or "..."))
+            self.tabs.setTabText(i, "Loading: " + (tab.title()[:20] or "..."))
 
     def _tab_changed(self, i):
         tab = self.current()
@@ -1143,10 +1143,10 @@ class Browser(QMainWindow):
                          "deepseek_model": AI_DEEPSEEK_MODEL}
             with open(os.path.join(BASE, "config.ini"), "w", encoding="utf-8") as f:
                 cfg.write(f)
-            self.status.setText(" ⚙ Настройки сохранены — перезапусти Aegis для применения")
+            self.status.setText(" ⚙ Settings saved — restart Aegis to apply")
 
     def update_blocklist(self):
-        self.status.setText(" ⏳ Загружаю лист вредоносных/фишинговых сайтов…")
+        self.status.setText(" ⏳ Downloading malicious/phishing site blocklist…")
 
         def work():
             total = set()
@@ -1157,13 +1157,13 @@ class Browser(QMainWindow):
                     pass
             if total:
                 with open(os.path.join(BASE, "blocklist.txt"), "w", encoding="utf-8") as f:
-                    f.write("# Aegis blocklist — автоматически обновлён\n")
+                    f.write("# Aegis blocklist — automatically updated\n")
                     for d in sorted(total):
                         f.write(d + "\n")
                 load_blocklist()
-                self.blocklist_updated.emit(" 🛡 Обновлено: %d опасных доменов" % len(DANGEROUS))
+                self.blocklist_updated.emit(" 🛡 Updated: %d dangerous domains" % len(DANGEROUS))
             else:
-                self.blocklist_updated.emit(" ⚠ Лист не загружен — проверь интернет или пополни blocklist.txt")
+                self.blocklist_updated.emit(" ⚠ Blocklist not downloaded — check your internet connection or update blocklist.txt")
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -1181,7 +1181,7 @@ class Browser(QMainWindow):
             (self.tabs.currentIndex() + 1) % self.tabs.count()))
 
 
-# ---------------- ЗАГРУЗКА ЛИСТА ----------------
+# ---------------- LIST DOWNLOAD ----------------
 def fetch_list(url: str, timeout=25) -> set:
     if TOR_ENABLED:
         cmd = ["curl", "-sS", "--socks5-hostname", "127.0.0.1:" + TOR_SOCKS_PORT,
@@ -1190,7 +1190,7 @@ def fetch_list(url: str, timeout=25) -> set:
             result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     timeout=timeout + 5)
         except FileNotFoundError:
-            raise RuntimeError("curl не найден; обновление листов через Tor недоступно")
+            raise RuntimeError("curl not found; blocklist updates through Tor are unavailable")
         if result.returncode != 0:
             raise RuntimeError(result.stderr.decode("utf-8", errors="replace"))
         text = result.stdout.decode("utf-8", errors="replace")

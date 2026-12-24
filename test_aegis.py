@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-"""Безопасные юнит-тесты Aegis: блокировка, HTTPS, парсинг листов.
-Тесты используют только выдуманные домены (.test) — никаких реальных malicious сайтов."""
+"""Safe Aegis unit tests: blocking, HTTPS, and blocklist parsing.
+Tests use only fictional .test domains — no real malicious sites."""
 import main
 from PyQt6.QtCore import QUrl
 
@@ -44,7 +44,7 @@ def test_https():
 def test_dangerous_html():
     html = main.dangerous_html("http://evil.test/")
     assert "evil.test" in html
-    assert "заблокирован" in html
+    assert "blocked" in html
 
 
 def test_home_search():

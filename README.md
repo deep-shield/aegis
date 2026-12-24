@@ -1,42 +1,42 @@
 # Aegis Browser
 
-Aegis — локальный браузер на Python, PyQt6 и QtWebEngine с Tor-режимом.
-Проект не требует сборки exe и не изменяет WDAC или SAC.
+Aegis is a local browser built with Python, PyQt6, and QtWebEngine, with a Tor mode.
+The project does not require an exe build and does not modify WDAC or SAC.
 
-## Возможности
+## Features
 
-- Tor Expert Bundle для Windows с автоматическим запуском.
-- Веб-трафик через SOCKS5 `127.0.0.1:9050`.
-- Блокировщик трекеров, рекламы и опасных доменов.
-- Ручное обновление блок-листа через HTTPS/Tor.
-  Автообновление отключено по умолчанию: OpenPhish не подписывает фид,
-  поэтому cryptographic integrity источника не гарантируется.
-- Hardening QtWebEngine: mixed content, clipboard, local file access,
-  hyperlink auditing и DNS prefetch в Tor-режиме.
-- HTTPS-only и строгий режим безопасности.
-- Блокировка WebRTC, геолокации, камеры, микрофона и уведомлений
-  в строгом режиме.
-- Большая поисковая строка на главной странице через DuckDuckGo.
-- Переводчик через Google Translate (текст отправляется в Google).
-- Уничтожение вкладок, cookies, кэша и истории при закрытии,
-  если включена опция `wipe_on_close`.
-- Премиальный интерфейс главной с аватаркой.
-- Иконка и аватарка приложения, splash-экран с прогрессом Tor.
-- Быстрый режим и локальный HTTP-кэш до 50 МБ.
-- Лёгкая sandbox для всей сессии на Windows Job Object.
-- Приватные вкладки и off-the-record профиль.
-- Локальный AI через Ollama. Удалённый AI в Tor-режиме отключён.
+- Official Tor Expert Bundle for Windows with automatic startup.
+- Web traffic through SOCKS5 `127.0.0.1:9050`.
+- Tracker, advertisement, and dangerous-domain blocking.
+- Manual blocklist updates through HTTPS/Tor.
+  Automatic updates are disabled by default: OpenPhish does not sign its feed,
+  so cryptographic integrity of the source is not guaranteed.
+- QtWebEngine hardening for mixed content, clipboard access, local file access,
+  hyperlink auditing, and DNS prefetch in Tor mode.
+- HTTPS-only mode and strict security mode.
+- WebRTC, geolocation, camera, microphone, and notification blocking
+  in strict mode.
+- A large search bar on the home page powered by DuckDuckGo.
+- Translation through Google Translate (text is sent to Google).
+- Tabs, cookies, cache, and history are destroyed on close
+  when `wipe_on_close` is enabled.
+- Premium home interface with an avatar.
+- Application icon and avatar, plus a splash screen with Tor progress.
+- Fast mode and a local HTTP cache up to 50 MB.
+- Lightweight session sandbox using a Windows Job Object.
+- Private tabs and an off-the-record profile.
+- Local AI through Ollama. Remote AI is disabled in Tor mode.
 
-## Требования
+## Requirements
 
-- Windows 10 или 11, x64.
-- Python и пакеты `PyQt6`, `PyQt6-WebEngine`.
-- Официальный Tor Expert Bundle для Windows.
-- `curl` для обновления блок-листов через Tor.
+- Windows 10 or 11, x64.
+- Python with the `PyQt6` and `PyQt6-WebEngine` packages.
+- The official Tor Expert Bundle for Windows.
+- `curl` for blocklist updates through Tor.
 
-## Запуск
+## Getting started
 
-1. Разместить официальный Tor Expert Bundle в каталоге `tor/` со структурой:
+1. Place the official Tor Expert Bundle in the `tor/` directory with this structure:
 
    ```text
    tor/
@@ -47,96 +47,96 @@ Aegis — локальный браузер на Python, PyQt6 и QtWebEngine с
        geoip6
    ```
 
-2. Запустить `START.bat` или:
+2. Run `START.bat`, or:
 
    ```bash
    python main.py
    ```
 
-3. Настройки находятся в `config.ini`. Шаблон: `config.example.ini`.
+3. Settings are stored in `config.ini`. See `config.example.ini` for a template.
 
-Tor запускается автоматически и ожидает `Bootstrapped 100%`.
-Если Tor не запустился, браузер не переключается на прямой IP.
+Tor starts automatically and waits for `Bootstrapped 100%`.
+If Tor does not start, the browser does not fall back to a direct IP connection.
 
-## Строгий режим безопасности
+## Strict security mode
 
-Строгий режим включает:
+Strict mode enables:
 
 - HTTPS-only;
-- блокировку WebRTC;
-- блокировку геолокации, камеры, микрофона и уведомлений;
-- защиту от DNS-утечек при включённом Tor.
+- WebRTC blocking;
+- geolocation, camera, microphone, and notification blocking;
+- DNS leak protection when Tor is enabled.
 
-Отдельный режим `strict_js` полностью запрещает JavaScript.
-Часть сайтов после этого может не работать.
+The separate `strict_js` mode disables JavaScript completely.
+Some websites may not work afterward.
 
-## Быстрый режим
+## Fast mode
 
-Быстрый режим отключает автоматическую загрузку изображений, иконок
-и плагинов, а также включает локальный disk cache до 50 МБ.
-Приватные вкладки кэш не используют.
+Fast mode disables automatic loading of images, icons, and plugins,
+and enables a local disk cache up to 50 MB.
+Private tabs do not use this cache.
 
-## In-memory профиль и wipe
+## In-memory profile and wipe
 
-При `wipe_on_close = 1` обычный профиль работает в off-the-record
-режиме с memory cache. Persistent profile и disk cache не создаются.
-Job Object не ограничивает запись на диск; Tor и Windows также могут
-создавать собственные временные данные.
+With `wipe_on_close = 1`, the regular profile runs in off-the-record
+mode with a memory cache. A persistent profile and disk cache are not created.
+A Job Object does not limit disk writes; Tor and Windows may also create
+their own temporary data.
 
-## Лёгкая sandbox для всей сессии
+## Lightweight session sandbox
 
-Дополнительный слой на Windows Job Object:
+An additional layer using a Windows Job Object:
 
-- ограничение числа активных процессов;
-- лимиты памяти процесса и всей сессии;
-- отдельный статус `Sandbox` в нижней строке.
+- limits the number of active processes;
+- limits process memory and total session memory;
+- shows a separate `Sandbox` status in the bottom bar.
 
-Это не полная файловая, реестровая или сетевая изоляция
-и не гарантия 100% защиты от эксплойтов.
+This is not complete file, registry, or network isolation,
+and it is not a guarantee of 100% protection against exploits.
 
-## Тесты
+## Tests
 
 ```bash
-python -m py_compile main.py test_aegis.py tor_ip_test.py
-python test_aegis.py
+python -m py_compile main.py ui_home.py test_aegis.py tor_ip_test.py
+AEGIS_NO_TOR=1 python test_aegis.py
 ```
 
-Ожидаемый результат: `ALL TESTS PASSED`.
+Expected result: `ALL TESTS PASSED`.
 
-Дополнительный сетевой smoke-тест Tor:
+An additional network smoke test for Tor:
 
 ```bash
 QT_QPA_PLATFORM=offscreen python tor_ip_test.py
 ```
 
-Тест открывает `api.ipify.org` и проверяет Tor-IP и блокировку WebRTC.
-Offscreen-сообщения GPU/Skia на Windows могут появляться,
-но это не Python-ошибка.
+The test opens `api.ipify.org` and checks the Tor IP and WebRTC blocking.
+Offscreen GPU/Skia messages on Windows may appear,
+but they are not Python errors.
 
-## Ограничения
+## Limitations
 
-- Tor не обеспечивает абсолютную анонимность.
-- Браузер не может полностью скрыть CPU, GPU, RAM и сетевой адаптер.
-- Провайдер может видеть факт использования Tor.
-- QtWebEngine использует значительное количество ОЗУ.
-- Настройки применяются после перезапуска браузера.
-- `config.ini` содержит локальные настройки и возможные API-ключи;
-  он исключён из `.gitignore`.
+- Tor does not provide absolute anonymity.
+- A browser cannot completely hide the CPU, GPU, RAM, and network adapter.
+- The provider can see that Tor is being used.
+- QtWebEngine uses a significant amount of RAM.
+- Settings apply after the browser is restarted.
+- `config.ini` contains local settings and possible API keys;
+  it is excluded by `.gitignore`.
 
-## Структура
+## Project structure
 
 ```text
-main.py              браузер, TorManager и SessionSandbox
-ui_home.py           премиальная главная страница
-test_aegis.py        юнит-тесты
-tor_ip_test.py       сетевой smoke-тест Tor
-START.bat            запуск на Windows
-avatar.png           аватарка для splash-экрана
-avatar-home.png      уменьшенная аватарка для главной
-aegis.ico            иконка приложения
-config.example.ini   шаблон настроек
-blocklist.txt        локальный блок-лист
-cache/               локальный HTTP-кэш, исключён из git
-session-data/        локальное хранилище браузера, исключён из git
-tor/                 официальный Tor Expert Bundle, исключён из git
+main.py              browser, TorManager, and SessionSandbox
+ui_home.py           premium home page
+test_aegis.py        unit tests
+tor_ip_test.py       Tor network smoke test
+START.bat            Windows launcher
+avatar.png           splash-screen avatar
+avatar-home.png      smaller home-page avatar
+aegis.ico            application icon
+config.example.ini   settings template
+blocklist.txt        local blocklist
+cache/               local HTTP cache, excluded from git
+session-data/        local browser storage, excluded from git
+tor/                 official Tor Expert Bundle, excluded from git
 ```
