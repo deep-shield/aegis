@@ -23,6 +23,7 @@ import tempfile
 from ui_theme import AEGIS_STYLESHEET, apply_theme
 from updater import check_for_updates, fetch_https_bytes, normalize_sha256
 from ui_updates import UpdateDialog
+from ui_phishing import PhishingCheckDialog
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 CFG = configparser.ConfigParser()
@@ -481,6 +482,7 @@ TRACKER_HOSTS = {
 }
 
 SEARCH_URL = "https://duckduckgo.com/?q=%s"
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 HOME_TITLE = "New Tab"
 
 FAVORITES = [
@@ -613,8 +615,23 @@ def host_of(url: QUrl) -> str:
     return normalize_host(url.host())
 
 
+def url_safety(url):
+    """Return a small, UI-safe result for the local phishing-blocklist check."""
+    if not isinstance(url, QUrl):
+        url = QUrl(str(url or ""))
+    scheme = url.scheme().lower()
+    host = host_of(url)
+    valid = scheme in {"http", "https"} and bool(host)
+    return {
+        "url": url.toString(),
+        "host": host or "Unknown",
+        "valid": valid,
+        "listed": bool(valid and is_dangerous(url)),
+    }
+
+
 def https_url(url: QUrl, enabled: bool) -> QUrl:
-    if enabled and url.scheme() == "http":
+    if enabled and url.scheme() == "http" and host_of(url) not in LOOPBACK_HOSTS:
         u = QUrl(url)
         u.setScheme("https")
         if u.port() == 80:
@@ -635,7 +652,9 @@ class Blocker(QWebEngineUrlRequestInterceptor):
             info.block(True)
             return
         if HTTPS_ONLY and url.scheme() == "http":
-            info.redirect(https_url(url, True))
+            upgraded = https_url(url, True)
+            if upgraded != url:
+                info.redirect(upgraded)
 
 
 # ---------------- AI ASSISTANT ----------------
@@ -690,6 +709,7 @@ from ui_home import home_html
 
 
 def dangerous_html(url: str) -> str:
+    host = host_of(QUrl(url)) or "Unknown"
     return """<!DOCTYPE html><html><head><meta charset="utf-8"><style>
     body { background:#1A0F0F; color:#F0D8D8; font-family:'Segoe UI',sans-serif;
            min-height:100vh; display:flex; flex-direction:column; align-items:center;
@@ -699,10 +719,11 @@ def dangerous_html(url: str) -> str:
     code { color:#E6C46B; }
     </style></head><body>
     <h1>Aegis: site blocked</h1>
+    <p>Hostname: <code>%s</code></p>
     <p>Address: <code>%s</code></p>
     <p>This domain is listed as malicious or phishing.
        Aegis blocked the load to protect you.</p>
-    </body></html>""" % html.escape(url, quote=True)
+    </body></html>""" % (html.escape(host, quote=True), html.escape(url, quote=True))
 
 
 # ---------------- TABS ----------------
@@ -714,6 +735,7 @@ class Tab(QWebEngineView):
         self.setPage(self.wpage)
         self._privacy_script_installed = False
         self._is_home = False
+        self._last_url = QUrl()
         self.hardening_errors = []
         settings = self.settings()
 
@@ -891,11 +913,11 @@ class SettingsDialog(QDialog):
         self.proxy_port.setPlaceholderText("9050 (Tor) / 8080")
         self.spoof = QCheckBox("User-Agent spoofing (partial fingerprint protection)")
         self.spoof.setChecked(SPOOF_UA)
-        self.strict_mode = QCheckBox("Strict security: HTTPS-only, WebRTC, geolocation, camera, microphone, notifications")
+        self.strict_mode = QCheckBox("Strict security: HTTPS-only, WebRTC, geolocation, camera, microphone, notifications (may reduce compatibility)")
         self.strict_mode.setChecked(STRICT_SECURITY)
-        self.https_only = QCheckBox("HTTPS-only: enforce TLS for all traffic")
+        self.https_only = QCheckBox("HTTPS-only: enforce TLS (may break HTTP-only sites)")
         self.https_only.setChecked(HTTPS_ONLY)
-        self.strict_js = QCheckBox("Strict mode: block JavaScript (drive-by protection)")
+        self.strict_js = QCheckBox("Strict mode: block JavaScript (may break some sites)")
         self.strict_js.setChecked(STRICT_JS)
         self.auto_blocklist = QCheckBox("Automatic blocklist updates (requires pinned SHA-256)")
         self.auto_blocklist.setChecked(AUTO_BLOCKLIST)
@@ -1125,6 +1147,11 @@ class Browser(QMainWindow):
         set_b.clicked.connect(self.open_settings)
         h.addWidget(set_b)
 
+        check_b = QPushButton("Check site")
+        check_b.setToolTip("Check this URL against the local phishing blocklist")
+        check_b.clicked.connect(self.check_current_site)
+        h.addWidget(check_b)
+
         updates_b = QPushButton("Updates")
         updates_b.setToolTip("Check for Aegis updates")
         updates_b.clicked.connect(self.open_updates)
@@ -1288,6 +1315,7 @@ class Browser(QMainWindow):
         tab.loadStarted.connect(lambda t=tab: self._loading(t))
         if url is None or (isinstance(url, QUrl) and url.toString().startswith("aegis://")):
             tab._is_home = True
+            tab._last_url = QUrl("aegis://home")
             tab.setHtml(home_html(self.home_status()))
         else:
             tab._is_home = False
@@ -1299,6 +1327,7 @@ class Browser(QMainWindow):
         tab._is_home = False
         if not isinstance(url, QUrl):
             url = QUrl(url)
+        tab._last_url = QUrl(url)
         if is_dangerous(url):
             tab.setHtml(dangerous_html(url.toString()))
         else:
@@ -1326,6 +1355,7 @@ class Browser(QMainWindow):
         self.current().setFocus()
 
     def _url_changed(self, tab, url):
+        tab._last_url = QUrl(url)
         if tab is self.current():
             self.addr.setText(url.toString() if url.scheme() != "aegis" else "")
 
@@ -1358,6 +1388,17 @@ class Browser(QMainWindow):
             self.translator_dlg = TranslatorDialog(self)
         self.translator_dlg.show()
         self.translator_dlg.raise_()
+
+    def check_current_site(self):
+        tab = self.current()
+        if tab:
+            url = getattr(tab, "_last_url", None)
+            if url is None:
+                url = tab.url()
+        else:
+            url = QUrl()
+        result = url_safety(url)
+        PhishingCheckDialog(result, parent=self).exec()
 
     def open_updates(self):
         if self._update_check_running:

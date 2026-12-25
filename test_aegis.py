@@ -51,15 +51,38 @@ def test_https():
     assert explicit_port.scheme() == "https"
     assert explicit_port.port() in (-1, 443)
     assert ":80" not in explicit_port.toString()
+    loopback = main.https_url(QUrl("http://127.0.0.1:8080/"), True)
+    assert loopback.scheme() == "http"
+    assert loopback.port() == 8080
+    assert main.https_url(QUrl("http://localhost:8080/"), True).scheme() == "http"
 
 
 def test_dangerous_html():
     html = main.dangerous_html("http://evil.test/")
     assert "evil.test" in html
+    assert "Hostname:" in html
     assert "blocked" in html
     unsafe = main.dangerous_html("http://evil.test/<script>alert(1)</script>")
     assert "<script>" not in unsafe
     assert "&lt;script&gt;" in unsafe
+
+
+def test_url_safety():
+    old = main.DANGEROUS
+    try:
+        main.DANGEROUS = {"evil.test"}
+        listed = main.url_safety(QUrl("https://sub.evil.test./path"))
+        assert listed["valid"] is True
+        assert listed["listed"] is True
+        assert listed["host"] == "sub.evil.test"
+        unlisted = main.url_safety(QUrl("https://example.test/"))
+        assert unlisted["valid"] is True
+        assert unlisted["listed"] is False
+        local = main.url_safety(QUrl("aegis://home"))
+        assert local["valid"] is False
+        assert local["listed"] is False
+    finally:
+        main.DANGEROUS = old
 
 
 def test_home_search():
@@ -254,6 +277,32 @@ def test_network_gate():
         main.TOR_ENABLED, main.TOR_NETWORK_READY = old
 
 
+def test_loopback_interceptor():
+    class Info:
+        def __init__(self):
+            self.redirected = False
+
+        def requestUrl(self):
+            return QUrl("http://127.0.0.1:8080/")
+
+        def block(self, value):
+            raise AssertionError("Loopback request should not be blocked")
+
+        def redirect(self, url):
+            self.redirected = True
+
+    old = (main.TOR_ENABLED, main.HTTPS_ONLY, main.DANGEROUS)
+    try:
+        main.TOR_ENABLED = False
+        main.HTTPS_ONLY = True
+        main.DANGEROUS = set()
+        info = Info()
+        main.Blocker.interceptRequest(object(), info)
+        assert info.redirected is False
+    finally:
+        main.TOR_ENABLED, main.HTTPS_ONLY, main.DANGEROUS = old
+
+
 def test_strict_security():
     assert 'RTCPeerConnection' in main.TOR_LEAK_JS
     assert 'webdriver' in main.FINGERPRINT_JS
@@ -377,6 +426,7 @@ if __name__ == "__main__":
     test_block()
     test_https()
     test_dangerous_html()
+    test_url_safety()
     test_home_search()
     test_home_status_cache()
     test_host_normalization()
@@ -386,6 +436,7 @@ if __name__ == "__main__":
     test_tor_port_selection()
     test_tor_port_exhaustion()
     test_network_gate()
+    test_loopback_interceptor()
     test_strict_security()
     test_tor_flags()
     test_updater()

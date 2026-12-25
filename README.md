@@ -8,6 +8,8 @@ The project does not require an exe build and does not modify WDAC or SAC.
 - Official Tor Expert Bundle for Windows with automatic startup.
 - Web traffic through SOCKS5 `127.0.0.1:9050`.
 - Tracker, advertisement, and dangerous-domain blocking.
+- **Check site** dialog for local phishing-blocklist results, with explicit
+  warnings that page content and reputation are not analyzed.
 - Manual blocklist updates through HTTPS/Tor, with atomic replacement of the live list.
   Automatic updates are disabled by default and require a pinned SHA-256;
   a configured pin is also checked for manual updates. OpenPhish does not sign its feed.
@@ -78,7 +80,9 @@ Strict mode enables:
 - DNS leak protection when Tor is enabled.
 
 The separate `strict_js` mode disables JavaScript completely.
-Some websites may not work afterward.
+Some websites may not work afterward. HTTPS-only leaves loopback HTTP URLs
+unchanged for local services; other HTTP URLs are upgraded, and an explicit
+port 80 is changed to the HTTPS default port.
 
 ## Fast mode
 
@@ -128,7 +132,7 @@ and it is not a guarantee of 100% protection against exploits.
 ## Tests
 
 ```bash
-python -m py_compile main.py ui_home.py ui_theme.py ui_updates.py updater.py test_aegis.py tor_ip_test.py
+python -m py_compile main.py ui_home.py ui_theme.py ui_updates.py ui_phishing.py updater.py test_aegis.py tor_ip_test.py
 AEGIS_NO_TOR=1 python test_aegis.py
 ```
 
@@ -183,6 +187,7 @@ main.py              browser, TorManager, and SessionSandbox
 ui_home.py           premium home page
 ui_theme.py          shared application theme
 ui_updates.py        update-check dialog
+ui_phishing.py       local site-safety check dialog
 updater.py           release metadata and verified download helpers
 test_aegis.py        unit tests
 tor_ip_test.py       Tor network smoke test
