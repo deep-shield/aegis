@@ -87,7 +87,7 @@ port 80 is changed to the HTTPS default port.
 ## Fast mode
 
 Fast mode disables automatic loading of images, icons, and plugins,
-and enables a local disk cache up to 50 MB.
+and uses a memory HTTP cache to reduce disk I/O.
 Private tabs do not use this cache.
 
 ## Updates and blocklist integrity
@@ -109,6 +109,10 @@ Private tabs do not use this cache.
   has its own cache entry.
 - The main window and local home page are preloaded while Tor bootstraps.
   Web traffic remains proxied and fails closed until Tor is ready.
+- Host normalization is cached up to 4096 entries to reduce repeated IDNA work.
+- Tor, strict, and fast modes use a memory HTTP cache instead of disk cache.
+  Other profiles keep the disk cache up to 50 MB; memory caching trades disk
+  I/O for additional RAM use.
 
 ## In-memory profile and wipe
 

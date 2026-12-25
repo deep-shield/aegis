@@ -115,6 +115,13 @@ def test_host_normalization():
         main.DANGEROUS = old
 
 
+def test_host_normalization_cache():
+    main.normalize_host.cache_clear()
+    assert main.normalize_host("ExAmPlE.TEST.") == "example.test"
+    main.normalize_host("ExAmPlE.TEST.")
+    assert main.normalize_host.cache_info().hits >= 1
+
+
 def test_blocklist_verification():
     raw = b"evil.test\n"
     digest = hashlib.sha256(raw).hexdigest()
@@ -430,6 +437,7 @@ if __name__ == "__main__":
     test_home_search()
     test_home_status_cache()
     test_host_normalization()
+    test_host_normalization_cache()
     test_blocklist_verification()
     test_atomic_blocklist_write()
     test_tor_readiness()

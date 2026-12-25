@@ -19,6 +19,7 @@ import time
 import shutil
 import ctypes
 import tempfile
+from functools import lru_cache
 
 from ui_theme import AEGIS_STYLESHEET, apply_theme
 from updater import check_for_updates, fetch_https_bytes, normalize_sha256
@@ -503,6 +504,7 @@ SOURCES = [
 ]
 
 
+@lru_cache(maxsize=4096)
 def normalize_host(host):
     """Normalize URL hosts to prevent trailing-dot and IDNA bypasses."""
     host = str(host or "").strip().lower().rstrip(".")
@@ -1065,8 +1067,12 @@ class Browser(QMainWindow):
             os.makedirs(session_dir, exist_ok=True)
             self.profile.setCachePath(cache_dir)
             self.profile.setPersistentStoragePath(session_dir)
-            self.profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.DiskHttpCache)
-            self.profile.setHttpCacheMaximumSize(50 * 1024 * 1024)
+            if TOR_ENABLED or STRICT_SECURITY or FAST_MODE:
+                # Avoid disk-cache I/O in privacy and performance modes.
+                self.profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.MemoryHttpCache)
+            else:
+                self.profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.DiskHttpCache)
+                self.profile.setHttpCacheMaximumSize(50 * 1024 * 1024)
         self.profile.setUrlRequestInterceptor(self.blocker)
         if SPOOF_UA:
             self.profile.setHttpUserAgent(
