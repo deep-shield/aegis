@@ -109,7 +109,9 @@ Private tabs do not use this cache.
   has its own cache entry.
 - The main window and local home page are preloaded while Tor bootstraps.
   Web traffic remains proxied and fails closed until Tor is ready.
-- Host normalization is cached up to 4096 entries to reduce repeated IDNA work.
+- Host normalization is cached up to 4096 entries, and request matching reuses
+  the normalized host instead of repeating IDNA work.
+- Private browser profiles are created lazily only when a private tab is opened.
 - Tor, strict, and fast modes use a memory HTTP cache instead of disk cache.
   Other profiles keep the disk cache up to 50 MB; memory caching trades disk
   I/O for additional RAM use.

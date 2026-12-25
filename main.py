@@ -594,8 +594,8 @@ def write_blocklist_atomic(path, domains):
         raise
 
 
-def match_host(host: str, patterns) -> bool:
-    host = normalize_host(host)
+def match_normalized_host(host: str, patterns) -> bool:
+    """Match an already normalized host without repeating IDNA work."""
     if host in patterns:
         return True
     parts = host.split(".")
@@ -605,12 +605,16 @@ def match_host(host: str, patterns) -> bool:
     return False
 
 
+def match_host(host: str, patterns) -> bool:
+    return match_normalized_host(normalize_host(host), patterns)
+
+
 def is_tracked(url: QUrl) -> bool:
-    return match_host(host_of(url), TRACKER_HOSTS)
+    return match_normalized_host(host_of(url), TRACKER_HOSTS)
 
 
 def is_dangerous(url: QUrl) -> bool:
-    return match_host(host_of(url), DANGEROUS)
+    return match_normalized_host(host_of(url), DANGEROUS)
 
 
 def host_of(url: QUrl) -> str:
@@ -1079,9 +1083,8 @@ class Browser(QMainWindow):
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
                 "Chrome/131.0.0.0 Safari/537.36")
-        self.private_profile = QWebEngineProfile(self)
-        self.private_profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.NoCache)
-        self.private_profile.setUrlRequestInterceptor(self.blocker)
+        # Private profiles are expensive to create; initialize them only on use.
+        self.private_profile = None
 
         load_blocklist()
         self._blocklist_auto_update_done = False
@@ -1251,6 +1254,8 @@ class Browser(QMainWindow):
             return
         self._wipe_done = True
         for profile in (self.profile, self.private_profile):
+            if profile is None:
+                continue
             try:
                 profile.cookieStore().deleteAllCookies()
             except Exception:
@@ -1309,8 +1314,16 @@ class Browser(QMainWindow):
             if getattr(tab, "_is_home", False):
                 tab.setHtml(home_html(self.home_status()))
 
+    def _get_private_profile(self):
+        if self.private_profile is None:
+            profile = QWebEngineProfile(self)
+            profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.NoCache)
+            profile.setUrlRequestInterceptor(self.blocker)
+            self.private_profile = profile
+        return self.private_profile
+
     def new_tab(self, url=None, private=False):
-        profile = self.private_profile if private else self.profile
+        profile = self._get_private_profile() if private else self.profile
         tab = Tab(profile, private=private)
         if tab.hardening_errors:
             self.status.setText(" ⚠ Security hardening warning: " + tab.hardening_errors[0])
