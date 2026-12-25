@@ -10,6 +10,10 @@ The project does not require an exe build and does not modify WDAC or SAC.
 - Tracker, advertisement, and dangerous-domain blocking.
 - **Check site** dialog for local phishing-blocklist results, with explicit
   warnings that page content and reputation are not analyzed.
+- Safe file downloads through HTTPS/Tor with a 512 MB limit, no overwrite,
+  partial-file cleanup, and no automatic execution.
+- Optional SHA-256 hash-only VirusTotal API v3 lookup. The file is never
+  uploaded by Aegis; an API key is required for an automatic VT verdict.
 - Manual blocklist updates through HTTPS/Tor, with atomic replacement of the live list.
   Automatic updates are disabled by default and require a pinned SHA-256;
   a configured pin is also checked for manual updates. OpenPhish does not sign its feed.
@@ -103,6 +107,16 @@ Private tabs do not use this cache.
   `blocklist_sha256`. Manual updates also use that pin when configured; without
   a pin they are explicitly unverified. Failed downloads preserve the old list.
 
+## Safe downloads and VirusTotal
+
+Downloads require HTTPS and, when Tor mode is enabled, a ready Tor connection.
+The destination is chosen with a save dialog; existing files are not overwritten.
+Completed files are hashed locally. If `virustotal.api_key` is configured, Aegis
+performs a hash-only VT API v3 lookup through the same HTTPS/Tor protections.
+The SHA-256 hash is sent to VirusTotal; the file itself is not uploaded.
+Missing API keys, request failures, and empty
+VT responses are shown as unavailable checks, never as proof of safety.
+
 ## Performance
 
 - The home HTML, avatar and link tiles are cached; each security-status state
@@ -138,7 +152,7 @@ and it is not a guarantee of 100% protection against exploits.
 ## Tests
 
 ```bash
-python -m py_compile main.py ui_home.py ui_theme.py ui_updates.py ui_phishing.py updater.py test_aegis.py tor_ip_test.py
+python -m py_compile main.py ui_home.py ui_theme.py ui_updates.py ui_phishing.py ui_downloads.py file_downloads.py updater.py test_aegis.py tor_ip_test.py
 AEGIS_NO_TOR=1 python test_aegis.py
 ```
 
@@ -194,6 +208,8 @@ ui_home.py           premium home page
 ui_theme.py          shared application theme
 ui_updates.py        update-check dialog
 ui_phishing.py       local site-safety check dialog
+ui_downloads.py      download result and no-auto-run warning
+file_downloads.py    safe filenames, SHA-256, and VT hash-only helpers
 updater.py           release metadata and verified download helpers
 test_aegis.py        unit tests
 tor_ip_test.py       Tor network smoke test

@@ -104,7 +104,7 @@ def _request(url):
     )
 
 
-def _curl_command(url, timeout, tor_enabled, tor_port, max_bytes=None):
+def _curl_command(url, timeout, tor_enabled, tor_port, max_bytes=None, headers=None):
     if urllib.parse.urlparse(url).scheme.lower() != "https":
         raise ValueError("Only HTTPS update URLs are allowed")
     # -q must be first: ignore user curlrc files and their proxy/redirect settings.
@@ -119,8 +119,27 @@ def _curl_command(url, timeout, tor_enabled, tor_port, max_bytes=None):
     if max_bytes is not None:
         # This is an additional hint; _stream_curl enforces the hard byte cap.
         command += ["--max-filesize", str(int(max_bytes))]
+    if headers:
+        # Header values are supplied on stdin, never in process arguments.
+        command += ["--config", "-"]
     command.append(url)
     return command
+
+
+def _header_config(headers):
+    """Build a curl config without putting secrets in argv or temporary files."""
+    if not headers:
+        return None
+    lines = []
+    for name, value in headers.items():
+        name = str(name)
+        value = str(value)
+        if not re.match(r"^[A-Za-z0-9-]+$", name):
+            raise ValueError("Invalid HTTP header name")
+        if not value or any(char in value for char in "\r\n\""):
+            raise ValueError("Invalid HTTP header value")
+        lines.append('header = "%s: %s"' % (name, value))
+    return ("\n".join(lines) + "\n").encode("utf-8")
 
 
 def _curl_environment(tor_enabled):
@@ -134,7 +153,7 @@ def _curl_environment(tor_enabled):
     return env
 
 
-def _stream_curl(command, timeout, max_bytes, tor_enabled, destination=None):
+def _stream_curl(command, timeout, max_bytes, tor_enabled, destination=None, config_bytes=None):
     """Stream curl output with a hard cap, without buffering an unlimited response."""
     stderr = tempfile.TemporaryFile()
     output = open(destination, "wb") if destination is not None else None
@@ -142,13 +161,28 @@ def _stream_curl(command, timeout, max_bytes, tor_enabled, destination=None):
     try:
         process = subprocess.Popen(
             command, stdout=subprocess.PIPE, stderr=stderr,
+            stdin=subprocess.PIPE if config_bytes is not None else subprocess.DEVNULL,
             env=_curl_environment(tor_enabled),
         )
+        if config_bytes is not None:
+            process.stdin.write(config_bytes)
+            process.stdin.close()
     except FileNotFoundError:
         if output is not None:
             output.close()
         stderr.close()
         raise RuntimeError("curl not found; update downloads are unavailable")
+    except Exception:
+        if "process" in locals() and process.poll() is None:
+            try:
+                process.kill()
+                process.wait()
+            except OSError:
+                pass
+        if output is not None:
+            output.close()
+        stderr.close()
+        raise
 
     timed_out = [False]
     def kill_process():
@@ -200,17 +234,22 @@ def _stream_curl(command, timeout, max_bytes, tor_enabled, destination=None):
     return total
 
 
-def _curl_fetch(url, timeout, max_bytes, tor_enabled, tor_port):
-    command = _curl_command(url, timeout, tor_enabled, tor_port, max_bytes=max_bytes)
-    raw = _stream_curl(command, timeout, max_bytes, tor_enabled)
+def _curl_fetch(url, timeout, max_bytes, tor_enabled, tor_port, headers=None):
+    command = _curl_command(url, timeout, tor_enabled, tor_port, max_bytes=max_bytes, headers=headers)
+    raw = _stream_curl(
+        command, timeout, max_bytes, tor_enabled, config_bytes=_header_config(headers),
+    )
     if len(raw) > max_bytes:
         raise ValueError("Update response is too large")
     return raw
 
 
-def _curl_download(url, destination, timeout, max_bytes, tor_enabled, tor_port):
-    command = _curl_command(url, timeout, tor_enabled, tor_port, max_bytes=max_bytes)
-    total = _stream_curl(command, timeout, max_bytes, tor_enabled, destination=destination)
+def _curl_download(url, destination, timeout, max_bytes, tor_enabled, tor_port, headers=None):
+    command = _curl_command(url, timeout, tor_enabled, tor_port, max_bytes=max_bytes, headers=headers)
+    total = _stream_curl(
+        command, timeout, max_bytes, tor_enabled, destination=destination,
+        config_bytes=_header_config(headers),
+    )
     if total > max_bytes or os.path.getsize(destination) > max_bytes:
         raise ValueError("Asset is too large")
 
@@ -222,11 +261,11 @@ def _tor_is_ready(tor_enabled, tor_ready):
 
 
 def fetch_https_bytes(url, timeout=25, max_bytes=4 * 1024 * 1024,
-                      tor_enabled=False, tor_port="9050", tor_ready=False):
+                      tor_enabled=False, tor_port="9050", tor_ready=False, headers=None):
     """Fetch an HTTPS resource with status, redirect, proxy, and size protections."""
     if not _tor_is_ready(tor_enabled, tor_ready):
         raise RuntimeError("Tor is not ready; HTTPS request blocked")
-    return _curl_fetch(url, timeout, max_bytes, tor_enabled, tor_port)
+    return _curl_fetch(url, timeout, max_bytes, tor_enabled, tor_port, headers=headers)
 
 
 def _read_json(url, timeout, opener, tor_enabled=False, tor_port="9050",

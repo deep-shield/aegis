@@ -10,6 +10,7 @@ import tempfile
 
 import main
 import updater
+import file_downloads
 from PyQt6.QtCore import QUrl
 
 
@@ -340,6 +341,162 @@ def test_tor_flags():
         main.TOR_ENABLED, main.TOR_PROTECT, main.TOR_SOCKS_PORT = old
 
 
+def test_file_download_helpers():
+    assert file_downloads.sanitize_filename("../evil.exe") == "evil.exe"
+    assert file_downloads.sanitize_filename("CON") == "_CON"
+    with tempfile.TemporaryDirectory() as directory:
+        path = file_downloads.destination_path(directory, "nested/report.txt")
+        assert os.path.dirname(path) == os.path.abspath(directory)
+        assert os.path.basename(path) == "report.txt"
+        with open(path, "wb") as handle:
+            handle.write(b"abc")
+        assert file_downloads.sha256_file(path) == hashlib.sha256(b"abc").hexdigest()
+
+    detected = file_downloads.parse_vt_payload({
+        "data": {"attributes": {"last_analysis_stats": {"malicious": 2, "suspicious": 1}}},
+    })
+    assert detected["status"] == "detected"
+    clean = file_downloads.parse_vt_payload({
+        "data": {"attributes": {"last_analysis_stats": {"malicious": 0, "suspicious": 0}}},
+    })
+    assert clean["status"] == "no_detections"
+    unavailable = file_downloads.parse_vt_payload({"data": {"attributes": {}}})
+    assert unavailable["status"] == "unavailable"
+
+
+def test_virustotal_hash_only():
+    digest = hashlib.sha256(b"abc").hexdigest()
+    calls = {}
+    def fake_fetch(url, **kwargs):
+        calls["url"] = url
+        calls.update(kwargs)
+        return json.dumps({
+            "data": {"attributes": {"last_analysis_stats": {"malicious": 0, "suspicious": 0}}},
+        }).encode("utf-8")
+
+    result = file_downloads.check_virustotal_sha256(
+        digest, "secret-key", tor_enabled=True, tor_port="19050", tor_ready=True,
+        fetcher=fake_fetch,
+    )
+    assert result["status"] == "no_detections"
+    assert calls["url"].endswith(digest)
+    assert "secret-key" not in calls["url"]
+    assert calls["headers"]["x-apikey"] == "secret-key"
+    assert calls["tor_enabled"] is True
+    assert calls["tor_port"] == "19050"
+    try:
+        file_downloads.check_virustotal_sha256(digest, "", fetcher=fake_fetch)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Missing VT API key was accepted")
+
+
+def test_download_policy():
+    class Status:
+        def setText(self, text):
+            self.text = text
+
+    class Dummy:
+        def __init__(self):
+            self.status = Status()
+
+    class Request:
+        def __init__(self, url):
+            self._url = QUrl(url)
+            self.cancelled = False
+
+        def url(self):
+            return self._url
+
+        def cancel(self):
+            self.cancelled = True
+
+    old = (main.TOR_ENABLED, main.TOR_NETWORK_READY, main.DANGEROUS)
+    try:
+        main.DANGEROUS = set()
+        main.TOR_ENABLED = False
+        request = Request("http://example.test/file")
+        main.Browser._on_download_requested(Dummy(), request)
+        assert request.cancelled
+
+        main.TOR_ENABLED = True
+        main.TOR_NETWORK_READY = False
+        request = Request("https://example.test/file")
+        main.Browser._on_download_requested(Dummy(), request)
+        assert request.cancelled
+
+        main.TOR_ENABLED = False
+        main.DANGEROUS = {"evil.test"}
+        request = Request("https://evil.test/file")
+        main.Browser._on_download_requested(Dummy(), request)
+        assert request.cancelled
+    finally:
+        main.TOR_ENABLED, main.TOR_NETWORK_READY, main.DANGEROUS = old
+
+
+def test_download_final_security():
+    class Request:
+        def url(self):
+            return QUrl("http://example.test/file")
+
+    class Dummy:
+        def __init__(self):
+            self.discarded = False
+            self.result = None
+
+        def _discard_download(self, record):
+            self.discarded = True
+
+        def _show_download_result(self, result):
+            self.result = result
+
+    old = (main.TOR_ENABLED, main.DANGEROUS)
+    try:
+        main.TOR_ENABLED = False
+        main.DANGEROUS = set()
+        dummy = Dummy()
+        main.Browser._finish_download(dummy, {
+            "request": Request(), "filename": "file.txt", "directory": "/tmp",
+        })
+        assert dummy.discarded
+        assert "security check" in dummy.result["error"]
+    finally:
+        main.TOR_ENABLED, main.DANGEROUS = old
+
+
+def test_shutdown_download_cleanup():
+    class Request:
+        def __init__(self, state):
+            self._state = state
+            self.cancelled = False
+
+        def state(self):
+            return self._state
+
+        def cancel(self):
+            self.cancelled = True
+
+    class Dummy:
+        def __init__(self):
+            self._tor_stopped = False
+            self.tor = None
+            self.discarded = []
+            complete = Request(main.QWebEngineDownloadRequest.DownloadState.DownloadCompleted)
+            partial = Request(main.QWebEngineDownloadRequest.DownloadState.DownloadInProgress)
+            self._downloads = {1: {"request": complete}, 2: {"request": partial}}
+            self.partial = partial
+
+        def _discard_download(self, record):
+            self.discarded.append(record["request"])
+
+    dummy = Dummy()
+    main.Browser.shutdown(dummy)
+    assert dummy.discarded == [dummy.partial]
+    assert dummy.partial.cancelled is True
+    assert dummy._downloads == {}
+
+
 def test_updater():
     digest = hashlib.sha256(b"abc").hexdigest()
     payload = [
@@ -393,6 +550,13 @@ def test_updater():
     assert command[command.index("--socks5-hostname") + 1] == "127.0.0.1:19050"
     assert command[command.index("--proto-redir") + 1] == "=https"
     assert command[command.index("--noproxy") + 1] == ""
+    header_command = updater._curl_command(
+        "https://example.test/Aegis.exe", 5, True, "19050",
+        headers={"x-apikey": "secret-key"},
+    )
+    assert "secret-key" not in header_command
+    assert header_command[-3:-1] == ["--config", "-"]
+    assert b"secret-key" in updater._header_config({"x-apikey": "secret-key"})
 
     original_fetch = updater._curl_fetch
     def fake_fetch(url, timeout, max_bytes, tor_enabled, tor_port):
@@ -447,5 +611,10 @@ if __name__ == "__main__":
     test_loopback_interceptor()
     test_strict_security()
     test_tor_flags()
+    test_file_download_helpers()
+    test_virustotal_hash_only()
+    test_download_policy()
+    test_download_final_security()
+    test_shutdown_download_cleanup()
     test_updater()
     print("ALL TESTS PASSED")

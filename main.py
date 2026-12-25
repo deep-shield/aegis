@@ -25,6 +25,11 @@ from ui_theme import AEGIS_STYLESHEET, apply_theme
 from updater import check_for_updates, fetch_https_bytes, normalize_sha256
 from ui_updates import UpdateDialog
 from ui_phishing import PhishingCheckDialog
+from file_downloads import (
+    MAX_DOWNLOAD_BYTES, check_virustotal_sha256, destination_path,
+    sanitize_filename, sha256_file,
+)
+from ui_downloads import DownloadResultDialog
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 CFG = configparser.ConfigParser()
@@ -60,6 +65,7 @@ AI_MODEL = cfg_get("ai", "model", "qwen2.5:1.5b")
 AI_API_KEY = cfg_get("ai", "api_key", "")
 AI_GEMINI_MODEL = cfg_get("ai", "gemini_model", "gemini-1.5-flash")
 AI_DEEPSEEK_MODEL = cfg_get("ai", "deepseek_model", "deepseek-chat")
+VT_API_KEY = cfg_get("virustotal", "api_key", "")
 
 TOR_LEAK_JS = r"""
 (function () {
@@ -458,16 +464,16 @@ class TorManager:
                 pass
         self.status = "off"
 
-from PyQt6.QtCore import Qt, QUrl, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QUrl, QTimer, QStandardPaths, pyqtSignal
 from PyQt6.QtGui import QFont, QIcon, QPixmap, QColor
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                              QTabWidget, QLineEdit, QPushButton, QLabel, QDialog,
                              QFormLayout, QComboBox, QCheckBox, QDialogButtonBox,
-                             QTextEdit, QSplashScreen)
+                             QTextEdit, QSplashScreen, QFileDialog)
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWebEngineCore import (QWebEngineProfile, QWebEnginePage,
                                    QWebEngineUrlRequestInterceptor, QWebEngineSettings,
-                                   QWebEngineScript)
+                                   QWebEngineScript, QWebEngineDownloadRequest)
 
 # ---------------- BLOCKLISTS ----------------
 TRACKER_HOSTS = {
@@ -948,6 +954,9 @@ class SettingsDialog(QDialog):
         self.ai_key = QLineEdit(AI_API_KEY)
         self.ai_key.setEchoMode(QLineEdit.EchoMode.Password)
         self.ai_key.setPlaceholderText("API key (Gemini/DeepSeek only)")
+        self.vt_key = QLineEdit(VT_API_KEY)
+        self.vt_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.vt_key.setPlaceholderText("VirusTotal API key (hash-only)")
         self.ai_model = QLineEdit(AI_MODEL)
         self.ai_model.setPlaceholderText("Ollama model, for example qwen2.5:1.5b")
 
@@ -967,10 +976,11 @@ class SettingsDialog(QDialog):
         lay.addRow("", self.sandbox_enabled)
         lay.addRow("AI provider:", self.ai_provider)
         lay.addRow("AI API key:", self.ai_key)
+        lay.addRow("VirusTotal API key:", self.vt_key)
         lay.addRow("Ollama model:", self.ai_model)
         note = QLabel("Tor: bundled tor.exe, SOCKS5 127.0.0.1:9050. Settings apply after restart.\n"
                       "With Tor enabled, web traffic goes through Tor; remote AI is disabled to protect your IP.\n"
-                      "Fast mode uses a local cache up to 50 MB and disables unnecessary images.\n"
+                      "Fast mode uses a memory HTTP cache and disables unnecessary images.\n"
                       "Sandbox: Job Object limits processes and memory, but does not fully isolate files, registry, or network.\n"
                       "Strict security enables HTTPS-only and blocks WebRTC, geolocation, camera, microphone, and notifications.\n"
                       "A browser cannot hide all hardware. The API key is stored locally in config.ini.")
@@ -1008,6 +1018,7 @@ class SettingsDialog(QDialog):
             "sandbox_enabled": self.sandbox_enabled.isChecked(),
             "ai_provider": self.ai_provider.currentText(),
             "ai_key": self.ai_key.text().strip(),
+            "vt_key": self.vt_key.text().strip(),
             "ai_model": self.ai_model.text().strip(),
         }
 
@@ -1045,6 +1056,7 @@ class Browser(QMainWindow):
     blocklist_updated = pyqtSignal(str)
     tor_ready = pyqtSignal(str)
     update_result = pyqtSignal(object)
+    download_result = pyqtSignal(object)
 
     def __init__(self, sandbox=None):
         super().__init__()
@@ -1052,6 +1064,7 @@ class Browser(QMainWindow):
         self._wipe_done = False
         self._update_check_running = False
         self._blocklist_update_lock = threading.Lock()
+        self._downloads = {}
         self.setWindowTitle("Aegis Browser")
         icon_path = os.path.join(BASE, "aegis.ico")
         if os.path.isfile(icon_path):
@@ -1078,6 +1091,7 @@ class Browser(QMainWindow):
                 self.profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.DiskHttpCache)
                 self.profile.setHttpCacheMaximumSize(50 * 1024 * 1024)
         self.profile.setUrlRequestInterceptor(self.blocker)
+        self.profile.downloadRequested.connect(self._on_download_requested)
         if SPOOF_UA:
             self.profile.setHttpUserAgent(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -1207,6 +1221,7 @@ class Browser(QMainWindow):
         self._bind_shortcuts()
         self.blocklist_updated.connect(self._on_blocklist_updated)
         self.update_result.connect(self._show_update_result)
+        self.download_result.connect(self._show_download_result)
 
     def start_tor(self):
         if not self.tor:
@@ -1241,6 +1256,22 @@ class Browser(QMainWindow):
         if self._tor_stopped:
             return
         self._tor_stopped = True
+        for key, record in list(self._downloads.items()):
+            request = record["request"]
+            try:
+                if request.state() == QWebEngineDownloadRequest.DownloadState.DownloadCompleted:
+                    # The file is complete; never delete it during shutdown.
+                    self._downloads.pop(key, None)
+                    continue
+            except Exception:
+                pass
+            try:
+                request.cancel()
+            except Exception:
+                pass
+            self._discard_download(record)
+            self._downloads.pop(key, None)
+        self._downloads.clear()
         if hasattr(self, "tabs"):
             for index in range(self.tabs.count() - 1, -1, -1):
                 widget = self.tabs.widget(index)
@@ -1319,6 +1350,7 @@ class Browser(QMainWindow):
             profile = QWebEngineProfile(self)
             profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.NoCache)
             profile.setUrlRequestInterceptor(self.blocker)
+            profile.downloadRequested.connect(self._on_download_requested)
             self.private_profile = profile
         return self.private_profile
 
@@ -1408,6 +1440,189 @@ class Browser(QMainWindow):
         self.translator_dlg.show()
         self.translator_dlg.raise_()
 
+    def _on_download_requested(self, request):
+        url = request.url()
+        if url.scheme().lower() != "https":
+            request.cancel()
+            self.status.setText(" ⚠ Downloads require HTTPS")
+            return
+        if TOR_ENABLED and not TOR_NETWORK_READY:
+            request.cancel()
+            self.status.setText(" ⚠ Tor is not ready; download blocked")
+            return
+        if is_dangerous(url):
+            request.cancel()
+            self.status.setText(" ⚠ Download blocked by phishing blocklist")
+            return
+        if request.totalBytes() > MAX_DOWNLOAD_BYTES:
+            request.cancel()
+            self.status.setText(" ⚠ Download exceeds the 512 MB limit")
+            return
+
+        suggested = sanitize_filename(request.suggestedFileName())
+        download_dir = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.DownloadLocation,
+        )
+        if not download_dir:
+            download_dir = os.path.expanduser("~")
+        selected, _ = QFileDialog.getSaveFileName(
+            self, "Save download", os.path.join(download_dir, suggested), "All files (*)",
+        )
+        if not selected:
+            request.cancel()
+            return
+        directory = os.path.dirname(selected)
+        filename = sanitize_filename(os.path.basename(selected))
+        try:
+            final_path = destination_path(directory, filename)
+        except ValueError as exc:
+            request.cancel()
+            self.status.setText(" ⚠ " + str(exc))
+            return
+        if not os.path.isdir(directory):
+            request.cancel()
+            self.status.setText(" ⚠ Selected download directory does not exist")
+            return
+        if os.path.exists(final_path):
+            request.cancel()
+            self.status.setText(" ⚠ File already exists; choose another name")
+            return
+
+        key = id(request)
+        self._downloads[key] = {
+            "request": request,
+            "directory": directory,
+            "filename": filename,
+            "url": url.toString(),
+        }
+        request.receivedBytesChanged.connect(lambda *args: self._on_download_progress(key))
+        request.stateChanged.connect(lambda *args: self._on_download_state(key))
+        request.isFinishedChanged.connect(lambda *args: self._on_download_state(key))
+        try:
+            request.setDownloadDirectory(directory)
+            request.setDownloadFileName(filename)
+            request.accept()
+        except Exception as exc:
+            self._downloads.pop(key, None)
+            request.cancel()
+            self.status.setText(" ⚠ Could not start download: %s" % exc)
+            return
+        self.status.setText(" ⬇ Downloading: " + filename)
+
+    def _on_download_progress(self, key):
+        record = self._downloads.get(key)
+        if not record:
+            return
+        request = record["request"]
+        if TOR_ENABLED and not TOR_NETWORK_READY:
+            request.cancel()
+            self.status.setText(" ⚠ Tor is not ready; download cancelled")
+            return
+        try:
+            too_large = (
+                request.receivedBytes() > MAX_DOWNLOAD_BYTES
+                or request.totalBytes() > MAX_DOWNLOAD_BYTES
+            )
+        except Exception:
+            return
+        if too_large:
+            request.cancel()
+            self.status.setText(" ⚠ Download exceeds the 512 MB limit")
+
+    def _on_download_state(self, key):
+        record = self._downloads.get(key)
+        if not record:
+            return
+        request = record["request"]
+        state = request.state()
+        if state in (
+            QWebEngineDownloadRequest.DownloadState.DownloadRequested,
+            QWebEngineDownloadRequest.DownloadState.DownloadInProgress,
+        ):
+            self._on_download_progress(key)
+            return
+        self._downloads.pop(key, None)
+        if state == QWebEngineDownloadRequest.DownloadState.DownloadCompleted:
+            self._finish_download(record)
+        else:
+            self._discard_download(record)
+            self.status.setText(" ⚠ Download cancelled or interrupted")
+
+    def _finish_download(self, record):
+        request = record["request"]
+        final_url = request.url()
+        if (
+            final_url.scheme().lower() != "https"
+            or is_dangerous(final_url)
+            or (TOR_ENABLED and not TOR_NETWORK_READY)
+        ):
+            self._discard_download(record)
+            self._show_download_result({
+                "name": record["filename"], "path": record["directory"],
+                "error": "Download failed final HTTPS/Tor/blocklist security check",
+            })
+            return
+        try:
+            directory = request.downloadDirectory() or record["directory"]
+            filename = request.downloadFileName() or record["filename"]
+            path = destination_path(directory, filename)
+            if not os.path.isfile(path):
+                raise FileNotFoundError("Downloaded file was not found")
+            result = {
+                "name": os.path.basename(path),
+                "path": path,
+                "sha256": "",
+                "vt": {},
+                "error": "",
+            }
+        except Exception as exc:
+            self._show_download_result({
+                "name": record["filename"], "path": record["directory"], "error": str(exc),
+            })
+            return
+
+        def work():
+            try:
+                result["sha256"] = sha256_file(path)
+                if VT_API_KEY:
+                    try:
+                        result["vt"] = check_virustotal_sha256(
+                            result["sha256"], VT_API_KEY,
+                            tor_enabled=TOR_ENABLED, tor_port=TOR_SOCKS_PORT,
+                            tor_ready=lambda: TOR_NETWORK_READY,
+                        )
+                    except Exception as exc:
+                        result["error"] = "VirusTotal check failed: %s" % exc
+                else:
+                    result["vt"] = {
+                        "status": "not_configured",
+                        "message": "VirusTotal API key is not configured; SHA-256 computed locally",
+                    }
+            except Exception as exc:
+                result["error"] = str(exc)
+            self.download_result.emit(result)
+
+        self.status.setText(" ⬇ Downloaded: " + result["name"] + " — computing SHA-256")
+        threading.Thread(target=work, daemon=True).start()
+
+    def _discard_download(self, record):
+        try:
+            request = record["request"]
+            directory = request.downloadDirectory() or record["directory"]
+            filename = request.downloadFileName() or record["filename"]
+            path = destination_path(directory, filename)
+            if os.path.isfile(path):
+                os.remove(path)
+        except Exception:
+            pass
+
+    def _show_download_result(self, result):
+        if result.get("error"):
+            self.status.setText(" ⚠ Download/VT check: " + str(result["error"]))
+        else:
+            self.status.setText(" ⬇ Download complete: " + str(result.get("name", "")))
+        DownloadResultDialog(result, parent=self).exec()
+
     def check_current_site(self):
         tab = self.current()
         if tab:
@@ -1472,6 +1687,7 @@ class Browser(QMainWindow):
             cfg["ai"] = {"provider": v["ai_provider"], "api_key": v["ai_key"],
                          "model": v["ai_model"], "gemini_model": AI_GEMINI_MODEL,
                          "deepseek_model": AI_DEEPSEEK_MODEL}
+            cfg["virustotal"] = {"api_key": v["vt_key"]}
             with open(os.path.join(BASE, "config.ini"), "w", encoding="utf-8") as f:
                 cfg.write(f)
             self.status.setText(" ⚙ Settings saved — restart Aegis to apply")
