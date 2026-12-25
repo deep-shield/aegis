@@ -8,11 +8,16 @@ The project does not require an exe build and does not modify WDAC or SAC.
 - Official Tor Expert Bundle for Windows with automatic startup.
 - Web traffic through SOCKS5 `127.0.0.1:9050`.
 - Tracker, advertisement, and dangerous-domain blocking.
-- Manual blocklist updates through HTTPS/Tor.
-  Automatic updates are disabled by default: OpenPhish does not sign its feed,
-  so cryptographic integrity of the source is not guaranteed.
+- Manual blocklist updates through HTTPS/Tor, with atomic replacement of the live list.
+  Automatic updates are disabled by default and require a pinned SHA-256;
+  a configured pin is also checked for manual updates. OpenPhish does not sign its feed.
+- Manual GitHub release checks with Tor-routed traffic when Tor mode is enabled.
+  Asset downloads require an independent SHA-256 pin; updates are never installed automatically.
 - QtWebEngine hardening for mixed content, clipboard access, local file access,
   hyperlink auditing, and DNS prefetch in Tor mode.
+- Host normalization for blocklist matching, including trailing-dot and IDNA handling.
+- Partial fingerprinting mitigations for webdriver and WebGL vendor/renderer values.
+  These do not make the browser indistinguishable from other browsers.
 - HTTPS-only mode and strict security mode.
 - WebRTC, geolocation, camera, microphone, and notification blocking
   in strict mode.
@@ -32,7 +37,7 @@ The project does not require an exe build and does not modify WDAC or SAC.
 - Windows 10 or 11, x64.
 - Python with the `PyQt6` and `PyQt6-WebEngine` packages.
 - The official Tor Expert Bundle for Windows.
-- `curl` for blocklist updates through Tor.
+- `curl` for blocklist and update downloads; update traffic uses Tor when Tor mode is enabled.
 
 ## Getting started
 
@@ -57,6 +62,11 @@ The project does not require an exe build and does not modify WDAC or SAC.
 
 Tor starts automatically and waits for `Bootstrapped 100%`.
 If Tor does not start, the browser does not fall back to a direct IP connection.
+An occupied SOCKS port is not treated as proof of Tor: Aegis selects a free
+fallback port and starts a separate bundled instance with its own data directory.
+Web, update, and blocklist requests remain blocked until bootstrap completes,
+and an unexpected Tor exit closes that gate again. Tor-enabled network APIs
+also require explicit readiness; they do not default to allowing a request.
 
 ## Strict security mode
 
@@ -76,12 +86,33 @@ Fast mode disables automatic loading of images, icons, and plugins,
 and enables a local disk cache up to 50 MB.
 Private tabs do not use this cache.
 
+## Updates and blocklist integrity
+
+- The **Updates** button manually checks GitHub release metadata through Tor
+  when Tor mode is enabled. Release pages open in an Aegis tab, not the system browser.
+- The updater and blocklist downloader use curl with HTTPS-only redirect rules,
+  hard streaming byte limits, temporary files, and atomic renaming. Tor requests
+  ignore curlrc files and proxy-bypass environment variables. Actual downloads require an independently supplied
+  SHA-256 pin; a digest from the same release metadata is not sufficient.
+  Updates are never installed automatically.
+- Automatic blocklist updates require both `auto_blocklist = 1` and a valid
+  `blocklist_sha256`. Manual updates also use that pin when configured; without
+  a pin they are explicitly unverified. Failed downloads preserve the old list.
+
+## Performance
+
+- The home HTML, avatar and link tiles are cached; each security-status state
+  has its own cache entry.
+- The main window and local home page are preloaded while Tor bootstraps.
+  Web traffic remains proxied and fails closed until Tor is ready.
+
 ## In-memory profile and wipe
 
 With `wipe_on_close = 1`, the regular profile runs in off-the-record
 mode with a memory cache. A persistent profile and disk cache are not created.
 A Job Object does not limit disk writes; Tor and Windows may also create
-their own temporary data.
+their own temporary data. Cache cleanup uses an independent Windows cleanup
+process so a packaged executable does not recursively launch itself.
 
 ## Lightweight session sandbox
 
@@ -97,7 +128,7 @@ and it is not a guarantee of 100% protection against exploits.
 ## Tests
 
 ```bash
-python -m py_compile main.py ui_home.py test_aegis.py tor_ip_test.py
+python -m py_compile main.py ui_home.py ui_theme.py ui_updates.py updater.py test_aegis.py tor_ip_test.py
 AEGIS_NO_TOR=1 python test_aegis.py
 ```
 
@@ -136,6 +167,8 @@ certificate may still be blocked; do not disable SAC/WDAC to work around it.
 ## Limitations
 
 - Tor does not provide absolute anonymity.
+- Fingerprinting protection is partial: canvas, screen, timezone, and other
+  browser fingerprints can still identify or distinguish a device.
 - A browser cannot completely hide the CPU, GPU, RAM, and network adapter.
 - The provider can see that Tor is being used.
 - QtWebEngine uses a significant amount of RAM.
@@ -148,6 +181,9 @@ certificate may still be blocked; do not disable SAC/WDAC to work around it.
 ```text
 main.py              browser, TorManager, and SessionSandbox
 ui_home.py           premium home page
+ui_theme.py          shared application theme
+ui_updates.py        update-check dialog
+updater.py           release metadata and verified download helpers
 test_aegis.py        unit tests
 tor_ip_test.py       Tor network smoke test
 START.bat            Windows launcher

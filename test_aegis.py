@@ -1,7 +1,15 @@
 # -*- coding: utf-8 -*-
 """Safe Aegis unit tests: blocking, HTTPS, and blocklist parsing.
 Tests use only fictional .test domains — no real malicious sites."""
+import hashlib
+import io
+import json
+import os
+import socket
+import tempfile
+
 import main
+import updater
 from PyQt6.QtCore import QUrl
 
 
@@ -39,12 +47,19 @@ def test_https():
     assert up.query() == "b=1"
     assert main.https_url(u, False).scheme() == "http"
     assert main.https_url(QUrl("https://example.com/"), True).scheme() == "https"
+    explicit_port = main.https_url(QUrl("http://example.com:80/a"), True)
+    assert explicit_port.scheme() == "https"
+    assert explicit_port.port() in (-1, 443)
+    assert ":80" not in explicit_port.toString()
 
 
 def test_dangerous_html():
     html = main.dangerous_html("http://evil.test/")
     assert "evil.test" in html
     assert "blocked" in html
+    unsafe = main.dangerous_html("http://evil.test/<script>alert(1)</script>")
+    assert "<script>" not in unsafe
+    assert "&lt;script&gt;" in unsafe
 
 
 def test_home_search():
@@ -55,8 +70,194 @@ def test_home_search():
     assert '🛡' not in html and '🧅' not in html
 
 
+def test_home_status_cache():
+    status = {"tor": "Ready", "https": "On", "strict": "On", "sandbox": "On", "wipe": "On"}
+    first = main.home_html(status)
+    assert "Ready" in first and "status-grid" in first
+    assert main.home_html(status) is first
+    changed = dict(status, tor="Off")
+    second = main.home_html(changed)
+    assert second is not first and "Off" in second
+
+
+def test_host_normalization():
+    assert main.normalize_host("ExAmPlE.TEST.") == "example.test"
+    assert main.normalize_host("bücher.de") == "xn--bcher-kva.de"
+    old = main.DANGEROUS
+    try:
+        main.DANGEROUS = {"evil.test"}
+        assert main.is_dangerous(QUrl("http://evil.test./"))
+        assert main.is_dangerous(QUrl("http://sub.evil.test/"))
+    finally:
+        main.DANGEROUS = old
+
+
+def test_blocklist_verification():
+    raw = b"evil.test\n"
+    digest = hashlib.sha256(raw).hexdigest()
+    assert main.verify_blocklist_bytes(raw, digest) == digest
+    try:
+        main.verify_blocklist_bytes(raw, "0" * 64)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("Mismatched blocklist hash was accepted")
+    try:
+        main.verify_blocklist_bytes(raw, "")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Missing blocklist hash was accepted")
+
+
+def test_atomic_blocklist_write():
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "blocklist.txt")
+        main.write_blocklist_atomic(path, {"b.test", "a.test"})
+        with open(path, "r", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        assert lines[-2:] == ["a.test", "b.test"]
+        assert not [name for name in os.listdir(directory) if name.startswith(".aegis-blocklist-")]
+        with open(path, "rb") as handle:
+            previous = handle.read()
+        original_replace = main.os.replace
+        def fail_replace(source, destination):
+            raise OSError("simulated rename failure")
+        main.os.replace = fail_replace
+        try:
+            try:
+                main.write_blocklist_atomic(path, {"new.test"})
+            except OSError:
+                pass
+            else:
+                raise AssertionError("Simulated rename failure was not reported")
+        finally:
+            main.os.replace = original_replace
+        with open(path, "rb") as handle:
+            assert handle.read() == previous
+        assert not [name for name in os.listdir(directory) if name.startswith(".aegis-blocklist-")]
+
+
+def test_tor_readiness():
+    old_ready = main.TOR_NETWORK_READY
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    manager = main.TorManager(port=str(port))
+    try:
+        assert manager.start() is False
+        assert manager.ready is False
+        assert main.TOR_NETWORK_READY is False
+    finally:
+        listener.close()
+        manager.stop()
+        main.TOR_NETWORK_READY = old_ready
+
+    class ExitedProcess:
+        stdout = []
+        returncode = 1
+
+        def poll(self):
+            return self.returncode
+
+    manager = main.TorManager(port="19999")
+    manager.process = ExitedProcess()
+    manager.ready = True
+    main.TOR_NETWORK_READY = True
+    try:
+        assert manager.wait_ready(0) is False
+        assert manager.ready is False
+        manager._read_output()
+        assert manager.ready is False
+        assert main.TOR_NETWORK_READY is False
+    finally:
+        main.TOR_NETWORK_READY = old_ready
+
+
+def test_tor_port_selection():
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = str(listener.getsockname()[1])
+    old = (main.TOR_ENABLED, main.TOR_CONFIG_PORT, main.TOR_SOCKS_PORT, main.TOR_NETWORK_READY)
+    try:
+        main.TOR_ENABLED = True
+        main.TOR_CONFIG_PORT = port
+        main.TOR_SOCKS_PORT = port
+        selected = main.choose_tor_port()
+        assert selected != port
+        assert selected.isdigit()
+    finally:
+        listener.close()
+        (
+            main.TOR_ENABLED, main.TOR_CONFIG_PORT, main.TOR_SOCKS_PORT,
+            main.TOR_NETWORK_READY,
+        ) = old
+
+
+def test_tor_port_exhaustion():
+    old = (
+        main.TOR_ENABLED, main.TOR_CONFIG_PORT, main.TOR_SOCKS_PORT,
+        main.TOR_NETWORK_READY, main.tor_port_open,
+    )
+    try:
+        main.TOR_ENABLED = True
+        main.TOR_CONFIG_PORT = "9050"
+        main.TOR_SOCKS_PORT = "9050"
+        main.TOR_NETWORK_READY = True
+        main.tor_port_open = lambda port: True
+        assert main.choose_tor_port() is None
+        assert main.TOR_SOCKS_PORT == ""
+        assert main.TOR_NETWORK_READY is False
+        assert "127.0.0.1:0" in main.build_chromium_flags()
+        manager = main.TorManager()
+        assert manager.start() is False
+        assert manager.ready is False
+    finally:
+        (
+            main.TOR_ENABLED, main.TOR_CONFIG_PORT, main.TOR_SOCKS_PORT,
+            main.TOR_NETWORK_READY, main.tor_port_open,
+        ) = old
+
+
+def test_network_gate():
+    class Info:
+        def __init__(self):
+            self.blocked = False
+
+        def requestUrl(self):
+            return QUrl("https://example.test/")
+
+        def block(self, value):
+            self.blocked = value
+
+        def redirect(self, url):
+            raise AssertionError("A gated request must not be redirected")
+
+    old = (main.TOR_ENABLED, main.TOR_NETWORK_READY)
+    try:
+        main.TOR_ENABLED = True
+        main.TOR_NETWORK_READY = False
+        info = Info()
+        main.Blocker.interceptRequest(object(), info)
+        assert info.blocked is True
+        try:
+            main.fetch_list("https://example.test/feed.txt")
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("Blocklist request ran while Tor was not ready")
+    finally:
+        main.TOR_ENABLED, main.TOR_NETWORK_READY = old
+
+
 def test_strict_security():
     assert 'RTCPeerConnection' in main.TOR_LEAK_JS
+    assert 'webdriver' in main.FINGERPRINT_JS
+    assert 'WebGLRenderingContext' in main.FINGERPRINT_JS
     assert 'geolocation' in main.STRICT_PERMISSIONS_JS
     assert 'getUserMedia' in main.STRICT_PERMISSIONS_JS
     assert 'Notification' in main.STRICT_PERMISSIONS_JS
@@ -83,12 +284,109 @@ def test_tor_flags():
         main.TOR_ENABLED, main.TOR_PROTECT, main.TOR_SOCKS_PORT = old
 
 
+def test_updater():
+    digest = hashlib.sha256(b"abc").hexdigest()
+    payload = [
+        {"tag_name": "v1.0.0", "html_url": "https://example.test/v1", "assets": []},
+        {"tag_name": "v1.1.0-unsigned", "prerelease": True,
+         "html_url": "https://example.test/v2", "assets": [{
+             "name": "Aegis.exe",
+             "browser_download_url": "https://example.test/Aegis.exe",
+             "digest": "sha256:" + digest,
+             "size": 3,
+         }]},
+    ]
+
+    def opener(request, timeout):
+        return io.BytesIO(json.dumps(payload).encode("utf-8"))
+
+    result = updater.check_for_updates("1.0.0", opener=opener)
+    assert result["update_available"] is True
+    assert result["latest"]["tag"] == "v1.1.0-unsigned"
+    assert updater.check_for_updates("1.1.0", opener=opener)["update_available"] is False
+    asset = result["latest"]["assets"][0]
+    with tempfile.TemporaryDirectory() as directory:
+        path, actual = updater.download_verified_asset(
+            asset, directory, expected_sha256=digest,
+            opener=lambda request, timeout: io.BytesIO(b"abc")
+        )
+        assert open(path, "rb").read() == b"abc"
+        assert actual == digest
+        try:
+            updater.download_verified_asset(
+                asset, directory, expected_sha256="0" * 64,
+                opener=lambda request, timeout: io.BytesIO(b"abc")
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Mismatched SHA-256 was accepted")
+    with tempfile.TemporaryDirectory() as directory:
+        try:
+            updater.download_verified_asset(
+                asset, directory, opener=lambda request, timeout: io.BytesIO(b"abc")
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Metadata-only digest was accepted as an independent pin")
+    command = updater._curl_command(
+        "https://example.test/Aegis.exe", 5, True, "19050", max_bytes=3,
+    )
+    assert "--socks5-hostname" in command
+    assert command[command.index("--socks5-hostname") + 1] == "127.0.0.1:19050"
+    assert command[command.index("--proto-redir") + 1] == "=https"
+    assert command[command.index("--noproxy") + 1] == ""
+
+    original_fetch = updater._curl_fetch
+    def fake_fetch(url, timeout, max_bytes, tor_enabled, tor_port):
+        assert tor_enabled is True
+        assert tor_port == "19050"
+        return json.dumps(payload).encode("utf-8")
+
+    updater._curl_fetch = fake_fetch
+    try:
+        routed = updater.check_for_updates(
+            "1.0.0", tor_enabled=True, tor_port="19050", tor_ready=True,
+        )
+        assert routed["update_available"] is True
+    finally:
+        updater._curl_fetch = original_fetch
+    try:
+        updater.check_for_updates("1.0.0", tor_enabled=True, opener=opener)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("Tor-enabled update check defaulted to ready")
+    called = []
+    try:
+        updater.check_for_updates(
+            "1.0.0", tor_enabled=True, tor_ready=False,
+            opener=lambda request, timeout: called.append(request.full_url),
+        )
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("Update request ran while Tor was not ready")
+    assert not called
+    assert updater.verify_sha256(b"abc", digest) == digest
+
+
 if __name__ == "__main__":
     test_parse()
     test_block()
     test_https()
     test_dangerous_html()
     test_home_search()
+    test_home_status_cache()
+    test_host_normalization()
+    test_blocklist_verification()
+    test_atomic_blocklist_write()
+    test_tor_readiness()
+    test_tor_port_selection()
+    test_tor_port_exhaustion()
+    test_network_gate()
     test_strict_security()
     test_tor_flags()
+    test_updater()
     print("ALL TESTS PASSED")

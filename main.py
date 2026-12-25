@@ -7,6 +7,9 @@ import os
 import sys
 import json
 import configparser
+import hashlib
+import html
+import hmac
 import threading
 import urllib.request
 import urllib.parse
@@ -15,6 +18,11 @@ import socket
 import time
 import shutil
 import ctypes
+import tempfile
+
+from ui_theme import AEGIS_STYLESHEET, apply_theme
+from updater import check_for_updates, fetch_https_bytes, normalize_sha256
+from ui_updates import UpdateDialog
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 CFG = configparser.ConfigParser()
@@ -38,8 +46,13 @@ STRICT_JS = cfg_get("security", "strict_js", "0") == "1"
 FAST_MODE = cfg_get("performance", "fast_mode", "0") == "1"
 SANDBOX_ENABLED = cfg_get("sandbox", "enabled", "0") == "1"
 AUTO_BLOCKLIST = cfg_get("security", "auto_blocklist", "0") == "1"
+BLOCKLIST_SHA256 = normalize_sha256(cfg_get("security", "blocklist_sha256", ""))
 TOR_ENABLED = cfg_get("tor", "enabled", "0") == "1" and not os.environ.get("AEGIS_NO_TOR")
 TOR_SOCKS_PORT = (cfg_get("tor", "socks_port", "9050").strip() or "9050")
+TOR_CONFIG_PORT = TOR_SOCKS_PORT
+# Web requests stay blocked until the managed Tor process reports bootstrap 100%.
+TOR_NETWORK_READY = False
+APP_VERSION = "1.1.0"
 AI_PROVIDER = cfg_get("ai", "provider", "ollama")
 AI_MODEL = cfg_get("ai", "model", "qwen2.5:1.5b")
 AI_API_KEY = cfg_get("ai", "api_key", "")
@@ -81,20 +94,43 @@ STRICT_PERMISSIONS_JS = r"""
 })();
 """
 
+FINGERPRINT_JS = r"""
+(function () {
+  try {
+    Object.defineProperty(navigator, 'webdriver', {value: false, configurable: true});
+    for (const ctor of [window.WebGLRenderingContext, window.WebGL2RenderingContext]) {
+      if (!ctor || !ctor.prototype || !ctor.prototype.getParameter) continue;
+      const original = ctor.prototype.getParameter;
+      ctor.prototype.getParameter = function (parameter) {
+        const ext = this.getExtension('WEBGL_debug_renderer_info');
+        if (ext && parameter === ext.UNMASKED_VENDOR_WEBGL) {
+          return 'Google Inc. (Intel)';
+        }
+        if (ext && parameter === ext.UNMASKED_RENDERER_WEBGL) {
+          return 'ANGLE (Intel, Iris Xe, OpenGL)';
+        }
+        return original.call(this, parameter);
+      };
+    }
+  } catch (e) {}
+})();
+"""
+
 
 def find_tor_exe():
     candidates = []
     if os.environ.get("AEGIS_TOR_EXE"):
         candidates.append(os.environ["AEGIS_TOR_EXE"])
-    found = shutil.which("tor") or shutil.which("tor.exe")
-    if found:
-        candidates.append(found)
+    # Prefer the bundled official bundle over an arbitrary PATH executable.
     candidates.extend([
         os.path.join(BASE, "tor", "tor", "tor.exe"),
         os.path.join(BASE, "tor.exe"),
         os.path.join(os.path.expanduser("~"), "Desktop", "Tor Browser", "Tor", "tor.exe"),
         os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Tor", "tor.exe"),
     ])
+    found = shutil.which("tor") or shutil.which("tor.exe")
+    if found:
+        candidates.append(found)
     for path in candidates:
         if path and os.path.isfile(path):
             return os.path.abspath(path)
@@ -113,6 +149,28 @@ def tor_port_open(port=None):
         return False
 
 
+def choose_tor_port():
+    """Select a free port before Chromium flags are created.
+
+    An occupied port is never treated as a ready Tor instance. A separate
+    bundled Tor process will use the selected free port and prove readiness
+    through its bootstrap log. Returns None if no free port is available.
+    """
+    global TOR_SOCKS_PORT, TOR_NETWORK_READY
+    TOR_SOCKS_PORT = TOR_CONFIG_PORT
+    TOR_NETWORK_READY = False
+    if not TOR_ENABLED or not tor_port_open(TOR_SOCKS_PORT):
+        return TOR_SOCKS_PORT
+    for port in range(19050, 19070):
+        candidate = str(port)
+        if not tor_port_open(candidate):
+            TOR_SOCKS_PORT = candidate
+            return candidate
+    # Do not return an occupied endpoint when every fallback is unavailable.
+    TOR_SOCKS_PORT = ""
+    return None
+
+
 def build_chromium_flags():
     features = ["Translate", "MediaRouter"]
     flags = [
@@ -124,7 +182,7 @@ def build_chromium_flags():
         "--no-pings",
     ]
     if TOR_ENABLED:
-        flags.append("--proxy-server=socks5://127.0.0.1:%s" % TOR_SOCKS_PORT)
+        flags.append("--proxy-server=socks5://127.0.0.1:%s" % (TOR_SOCKS_PORT or "0"))
         if TOR_PROTECT:
             flags.append('--host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"')
     elif PROXY_HOST and PROXY_PORT:
@@ -250,19 +308,47 @@ class TorManager:
         self._ready = threading.Event()
         self._lines = []
         self._started_by_us = False
+        self._stopping = False
 
     def start(self):
-        if tor_port_open(self.port):
-            self.ready = True
-            self.status = "already running"
+        global TOR_NETWORK_READY
+        TOR_NETWORK_READY = False
+        if not self.port:
+            self.ready = False
+            self.error = "No free Tor SOCKS port is available"
+            self.status = "error"
             self._ready.set()
+            return False
+        if self.process and self.process.poll() is not None:
+            self.ready = False
+            self.error = "Tor exited with code %s" % self.process.returncode
+            self.status = "error"
+            self._ready.set()
+            return False
+        if self.ready:
+            TOR_NETWORK_READY = True
             return True
+        if self.process and self.process.poll() is None:
+            return True
+        if tor_port_open(self.port):
+            # A listening TCP port is not proof of a bootstrapped Tor client.
+            # Refuse an unverified listener instead of risking a direct fallback.
+            self.ready = False
+            self.error = "Tor port %s is already in use; refusing an unverified listener" % self.port
+            self.status = "error"
+            self._ready.set()
+            return False
+        self._stopping = False
+        self._ready.clear()
+        self.error = ""
         exe = find_tor_exe()
         if not exe:
             self.error = "tor.exe not found"
             self.status = "not found"
             return False
-        data_dir = os.path.join(BASE, "tor-data")
+        data_name = "tor-data" if self.port == TOR_CONFIG_PORT else "tor-data-" + hashlib.sha256(
+            self.port.encode("utf-8")).hexdigest()[:8]
+        data_dir = os.path.join(BASE, data_name)
         os.makedirs(data_dir, exist_ok=True)
         geo_dir = os.path.join(BASE, "tor", "data")
         args = [exe, "--SocksPort", "127.0.0.1:" + self.port,
@@ -287,8 +373,10 @@ class TorManager:
         return True
 
     def _read_output(self):
+        global TOR_NETWORK_READY
+        process = self.process
         try:
-            for line in self.process.stdout:
+            for line in process.stdout:
                 line = line.strip()
                 if not line:
                     continue
@@ -303,32 +391,63 @@ class TorManager:
                     if "Bootstrapped 100%" in line:
                         self.progress = 100
                         self.ready = True
+                        TOR_NETWORK_READY = True
                         self.status = "ready"
                         self._ready.set()
-        except Exception:
-            pass
+        except Exception as exc:
+            if not self._stopping and self.process is process:
+                self.ready = False
+                TOR_NETWORK_READY = False
+                self.error = "Tor output error: %s" % exc
+                self.status = "error"
+                self._ready.set()
         finally:
-            if self.process and self.process.poll() is not None and not self.ready:
-                self.error = "Tor exited with code %s" % self.process.returncode
+            if (self.process is process and process.poll() is not None
+                    and not self._stopping):
+                # Tor can exit after bootstrap; never leave a stale ready state.
+                self.ready = False
+                TOR_NETWORK_READY = False
+                self.error = "Tor exited with code %s" % process.returncode
                 self.status = "error"
                 self._ready.set()
 
     def wait_ready(self, timeout=90):
+        global TOR_NETWORK_READY
+        if self.process and self.process.poll() is not None:
+            self.ready = False
+            TOR_NETWORK_READY = False
+            self.error = "Tor exited with code %s" % self.process.returncode
+            self.status = "error"
+            self._ready.set()
+            return False
         if self.ready:
+            TOR_NETWORK_READY = True
             return True
-        if not self.process and not tor_port_open(self.port):
+        if self._ready.is_set() or not self.process:
             return False
         deadline = time.time() + timeout
         while time.time() < deadline:
+            if self.process.poll() is not None:
+                self.ready = False
+                TOR_NETWORK_READY = False
+                self.error = "Tor exited with code %s" % self.process.returncode
+                self.status = "error"
+                self._ready.set()
+                return False
             if self.ready:
+                TOR_NETWORK_READY = True
                 return True
-            if self.process and self.process.poll() is not None:
+            if self._ready.is_set():
                 return False
             time.sleep(0.2)
         return False
 
     def stop(self):
+        global TOR_NETWORK_READY
+        self._stopping = True
         self.ready = False
+        TOR_NETWORK_READY = False
+        self._ready.set()
         if self.process and self.process.poll() is None:
             try:
                 self.process.kill()
@@ -382,6 +501,17 @@ SOURCES = [
 ]
 
 
+def normalize_host(host):
+    """Normalize URL hosts to prevent trailing-dot and IDNA bypasses."""
+    host = str(host or "").strip().lower().rstrip(".")
+    if not host:
+        return ""
+    try:
+        return host.encode("idna").decode("ascii")
+    except (UnicodeError, ValueError):
+        return host
+
+
 def parse_list_text(text: str, allow_bare_urls: bool = False) -> set:
     found = set()
 
@@ -391,6 +521,7 @@ def parse_list_text(text: str, allow_bare_urls: bool = False) -> set:
             return False
         if "/" in candidate:
             candidate = candidate.split("/", 1)[0]
+        candidate = normalize_host(candidate)
         if not candidate or candidate.startswith(".") or candidate.endswith("."):
             return False
         if "." not in candidate or candidate.replace(".", "").isdigit():
@@ -417,7 +548,9 @@ def parse_list_text(text: str, allow_bare_urls: bool = False) -> set:
                 except Exception:
                     host = None
                 if host:
-                    found.add(host.lower().rstrip("."))
+                    normalized = normalize_host(host)
+                    if normalized:
+                        found.add(normalized)
             else:
                 domain = valid_domain(candidate)
                 if domain:
@@ -427,15 +560,38 @@ def parse_list_text(text: str, allow_bare_urls: bool = False) -> set:
 
 def load_blocklist():
     global DANGEROUS
-    DANGEROUS = set()
     path = os.path.join(BASE, "blocklist.txt")
     if not os.path.exists(path):
         return
     with open(path, "r", encoding="utf-8", errors="replace") as f:
-        DANGEROUS.update(parse_list_text(f.read()))
+        parsed = parse_list_text(f.read())
+    # Replace the live set only after a complete successful read.
+    DANGEROUS = parsed
+
+
+def write_blocklist_atomic(path, domains):
+    """Write a complete blocklist beside its destination, then atomically replace it."""
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    descriptor, temporary_path = tempfile.mkstemp(prefix=".aegis-blocklist-", dir=directory)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write("# Aegis blocklist — automatically updated\n")
+            for domain in sorted(domains):
+                handle.write(domain + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, path)
+    except Exception:
+        try:
+            os.unlink(temporary_path)
+        except OSError:
+            pass
+        raise
 
 
 def match_host(host: str, patterns) -> bool:
+    host = normalize_host(host)
     if host in patterns:
         return True
     parts = host.split(".")
@@ -454,13 +610,16 @@ def is_dangerous(url: QUrl) -> bool:
 
 
 def host_of(url: QUrl) -> str:
-    return url.host().lower()
+    return normalize_host(url.host())
 
 
 def https_url(url: QUrl, enabled: bool) -> QUrl:
     if enabled and url.scheme() == "http":
         u = QUrl(url)
         u.setScheme("https")
+        if u.port() == 80:
+            # Do not turn an explicit HTTP port into HTTPS on port 80.
+            u.setPort(-1)
         return u
     return url
 
@@ -468,6 +627,10 @@ def https_url(url: QUrl, enabled: bool) -> QUrl:
 class Blocker(QWebEngineUrlRequestInterceptor):
     def interceptRequest(self, info):
         url = info.requestUrl()
+        if TOR_ENABLED and not TOR_NETWORK_READY and url.scheme() in {"http", "https", "ws", "wss", "ftp"}:
+            # Fail closed even if an unrelated service occupies the SOCKS port.
+            info.block(True)
+            return
         if is_tracked(url) or is_dangerous(url):
             info.block(True)
             return
@@ -539,7 +702,7 @@ def dangerous_html(url: str) -> str:
     <p>Address: <code>%s</code></p>
     <p>This domain is listed as malicious or phishing.
        Aegis blocked the load to protect you.</p>
-    </body></html>""" % url
+    </body></html>""" % html.escape(url, quote=True)
 
 
 # ---------------- TABS ----------------
@@ -550,29 +713,47 @@ class Tab(QWebEngineView):
         self.wpage = QWebEnginePage(profile, self)
         self.setPage(self.wpage)
         self._privacy_script_installed = False
+        self._is_home = False
+        self.hardening_errors = []
+        settings = self.settings()
+
+        def apply_setting(name, value):
+            try:
+                # Resolve the enum inside the guard as well as the setter call.
+                attribute = getattr(QWebEngineSettings.WebAttribute, name)
+                settings.setAttribute(attribute, value)
+            except Exception as exc:
+                # One unsupported attribute must not skip later protections.
+                self.hardening_errors.append("%s: %s" % (name, exc))
+
+        attributes = [
+            ("AllowRunningInsecureContent", False),
+            ("AllowGeolocationOnInsecureOrigins", False),
+            ("JavascriptCanAccessClipboard", False),
+            ("JavascriptCanPaste", False),
+            ("LocalContentCanAccessFileUrls", False),
+            ("LocalContentCanAccessRemoteUrls", False),
+            ("HyperlinkAuditingEnabled", False),
+            ("PlaybackRequiresUserGesture", True),
+        ]
         if STRICT_JS:
-            self.settings().setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, False)
+            attributes.append(("JavascriptEnabled", False))
         if FAST_MODE:
-            self.settings().setAttribute(QWebEngineSettings.WebAttribute.AutoLoadImages, False)
-            self.settings().setAttribute(QWebEngineSettings.WebAttribute.AutoLoadIconsForPage, False)
-            self.settings().setAttribute(QWebEngineSettings.WebAttribute.PluginsEnabled, False)
-            self.settings().setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, True)
-        try:
-            settings = self.settings()
-            settings.setAttribute(QWebEngineSettings.WebAttribute.AllowRunningInsecureContent, False)
-            settings.setAttribute(QWebEngineSettings.WebAttribute.AllowGeolocationOnInsecureOrigins, False)
-            settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanAccessClipboard, False)
-            settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanPaste, False)
-            settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, False)
-            settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, False)
-            settings.setAttribute(QWebEngineSettings.WebAttribute.HyperlinkAuditingEnabled, False)
-            settings.setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, True)
-            if TOR_ENABLED and TOR_PROTECT:
-                settings.setAttribute(QWebEngineSettings.WebAttribute.DnsPrefetchEnabled, False)
-            if STRICT_SECURITY:
-                settings.setAttribute(QWebEngineSettings.WebAttribute.ScreenCaptureEnabled, False)
-        except Exception:
-            pass
+            attributes.extend([
+                ("AutoLoadImages", False),
+                ("AutoLoadIconsForPage", False),
+                ("PluginsEnabled", False),
+            ])
+        if TOR_ENABLED and TOR_PROTECT:
+            attributes.append(("DnsPrefetchEnabled", False))
+        if STRICT_SECURITY:
+            attributes.append(("ScreenCaptureEnabled", False))
+        for name, value in attributes:
+            apply_setting(name, value)
+
+        # Install before setHtml() as well as load(): home-page navigation must
+        # receive the same privacy scripts as ordinary remote pages.
+        self._install_privacy_script()
 
     def _install_privacy_script(self):
         if self._privacy_script_installed:
@@ -582,6 +763,7 @@ class Tab(QWebEngineView):
         source = TOR_LEAK_JS
         if STRICT_SECURITY:
             source += STRICT_PERMISSIONS_JS
+            source += FINGERPRINT_JS
         if not source:
             return
         script = QWebEngineScript()
@@ -715,8 +897,10 @@ class SettingsDialog(QDialog):
         self.https_only.setChecked(HTTPS_ONLY)
         self.strict_js = QCheckBox("Strict mode: block JavaScript (drive-by protection)")
         self.strict_js.setChecked(STRICT_JS)
-        self.auto_blocklist = QCheckBox("Automatic blocklist updates (no source signature — at your own risk)")
+        self.auto_blocklist = QCheckBox("Automatic blocklist updates (requires pinned SHA-256)")
         self.auto_blocklist.setChecked(AUTO_BLOCKLIST)
+        self.blocklist_sha256 = QLineEdit(BLOCKLIST_SHA256)
+        self.blocklist_sha256.setPlaceholderText("64 hex characters")
         self.tor_enabled = QCheckBox("Tor mode: automatically start Tor and hide your IP")
         self.tor_enabled.setChecked(TOR_ENABLED)
         self.tor_protect = QCheckBox("Tor: block DNS and WebRTC leaks")
@@ -747,6 +931,7 @@ class SettingsDialog(QDialog):
         lay.addRow("", self.https_only)
         lay.addRow("", self.strict_js)
         lay.addRow("", self.auto_blocklist)
+        lay.addRow("Blocklist SHA-256:", self.blocklist_sha256)
         lay.addRow("", self.tor_enabled)
         lay.addRow("", self.tor_protect)
         lay.addRow("", self.wipe_on_close)
@@ -789,6 +974,7 @@ class SettingsDialog(QDialog):
             "https_only": self.https_only.isChecked() or self.strict_mode.isChecked(),
             "strict_js": self.strict_js.isChecked(),
             "auto_blocklist": self.auto_blocklist.isChecked(),
+            "blocklist_sha256": self.blocklist_sha256.text().strip().lower(),
             "strict_mode": self.strict_mode.isChecked(),
             "fast_mode": self.fast_mode.isChecked(),
             "sandbox_enabled": self.sandbox_enabled.isChecked(),
@@ -798,34 +984,52 @@ class SettingsDialog(QDialog):
         }
 
 
+def start_detached_cleanup(base):
+    """Start cleanup without relying on a frozen sys.executable."""
+    env = os.environ.copy()
+    if os.name == "nt":
+        env["AEGIS_CLEANUP_BASE"] = base
+        script = (
+            "Start-Sleep -Seconds 3; "
+            "foreach ($name in @('cache','session-data')) { "
+            "$path = Join-Path -Path $env:AEGIS_CLEANUP_BASE -ChildPath $name; "
+            "if (Test-Path -LiteralPath $path) { "
+            "Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue } }"
+        )
+        command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script]
+    else:
+        cleanup = (
+            "import os,shutil,sys,time; time.sleep(3); base=sys.argv[1]; "
+            "[shutil.rmtree(os.path.join(base,name), ignore_errors=True) "
+            "for name in ('cache','session-data')]"
+        )
+        command = [sys.executable, "-c", cleanup, base]
+    # DETACHED_PROCESS can make PowerShell exit without running the script on
+    # Windows. A hidden console lets the independent cleanup finish reliably.
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    return subprocess.Popen(
+        command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, creationflags=creationflags)
+
+
 # ---------------- MAIN WINDOW ----------------
 class Browser(QMainWindow):
     blocklist_updated = pyqtSignal(str)
     tor_ready = pyqtSignal(str)
+    update_result = pyqtSignal(object)
 
     def __init__(self, sandbox=None):
         super().__init__()
         self.sandbox = sandbox
         self._wipe_done = False
+        self._update_check_running = False
+        self._blocklist_update_lock = threading.Lock()
         self.setWindowTitle("Aegis Browser")
         icon_path = os.path.join(BASE, "aegis.ico")
         if os.path.isfile(icon_path):
             self.setWindowIcon(QIcon(icon_path))
         self.resize(1200, 800)
-        self.setStyleSheet("""
-            QMainWindow, QWidget { background:#0f1115; color:#d7dce2; }
-            QTabWidget::pane { border:0; }
-            QTabBar::tab { background:#181c22; color:#9aa3af; border-top-left-radius:10px;
-                           border-top-right-radius:10px; padding:6px 14px; margin:3px 2px 0;
-                           font-size:12px; }
-            QTabBar::tab:selected { background:#242a33; color:#ffffff; border-top:2px solid #8ab4f8; }
-            QLineEdit#addr { background:#181c22; color:#e6e8eb; border:1px solid #39414d;
-                             border-radius:12px; padding:5px 14px; font-size:13px; }
-            QLineEdit#addr:focus { border-color:#8ab4f8; }
-            QPushButton { background:transparent; color:#c7ccd4; border:0;
-                          font-size:13px; padding:3px 7px; border-radius:6px; }
-            QPushButton:hover { background:#242a33; }
-        """)
+        self.setStyleSheet(AEGIS_STYLESHEET)
 
         self.blocker = Blocker(self)
         if WIPE_ON_CLOSE:
@@ -853,8 +1057,8 @@ class Browser(QMainWindow):
 
         load_blocklist()
         self._blocklist_auto_update_done = False
-        if AUTO_BLOCKLIST and not TOR_ENABLED:
-            QTimer.singleShot(5000, self.update_blocklist)
+        if AUTO_BLOCKLIST and BLOCKLIST_SHA256 and not TOR_ENABLED:
+            QTimer.singleShot(5000, lambda: self.update_blocklist(automatic=True))
 
         central = QWidget()
         vbox = QVBoxLayout(central)
@@ -875,7 +1079,7 @@ class Browser(QMainWindow):
             b.setFixedSize(14, 14)
             b.setToolTip(tip)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.setStyleSheet("background:%s; border-radius:7px; padding:0;" % color)
+            b.setStyleSheet("background:%s; border:0; border-radius:7px; padding:0;" % color)
             b.clicked.connect(fn)
             h.addWidget(b)
         h.addSpacing(10)
@@ -921,9 +1125,14 @@ class Browser(QMainWindow):
         set_b.clicked.connect(self.open_settings)
         h.addWidget(set_b)
 
+        updates_b = QPushButton("Updates")
+        updates_b.setToolTip("Check for Aegis updates")
+        updates_b.clicked.connect(self.open_updates)
+        h.addWidget(updates_b)
+
         upd_b = QPushButton("Blocklists")
         upd_b.setToolTip("Update malicious/phishing site blocklist")
-        upd_b.clicked.connect(self.update_blocklist)
+        upd_b.clicked.connect(lambda: self.update_blocklist())
         h.addWidget(upd_b)
         vbox.addWidget(bar)
 
@@ -961,6 +1170,7 @@ class Browser(QMainWindow):
         self.new_tab(QUrl("aegis://home"))
         self._bind_shortcuts()
         self.blocklist_updated.connect(self._on_blocklist_updated)
+        self.update_result.connect(self._show_update_result)
 
     def start_tor(self):
         if not self.tor:
@@ -985,10 +1195,11 @@ class Browser(QMainWindow):
 
     def _on_tor_ready(self, message):
         self.status.setText(message)
-        if (AUTO_BLOCKLIST and not self._blocklist_auto_update_done
+        self.refresh_home_pages()
+        if (AUTO_BLOCKLIST and BLOCKLIST_SHA256 and not self._blocklist_auto_update_done
                 and self.tor and self.tor.ready):
             self._blocklist_auto_update_done = True
-            self.update_blocklist()
+            self.update_blocklist(automatic=True)
 
     def shutdown(self):
         if self._tor_stopped:
@@ -1019,16 +1230,8 @@ class Browser(QMainWindow):
                 profile.clearAllVisitedLinks()
             except Exception:
                 pass
-        cleanup = (
-            "import os,shutil,sys,time; time.sleep(3); base=sys.argv[1]; "
-            "[shutil.rmtree(os.path.join(base,name), ignore_errors=True) "
-            "for name in ('cache','session-data')]"
-        )
-        creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) if os.name == "nt" else 0
         try:
-            subprocess.Popen([sys.executable, "-c", cleanup, BASE],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, creationflags=creationflags)
+            start_detached_cleanup(BASE)
         except Exception:
             for name in ("cache", "session-data"):
                 path = os.path.join(BASE, name)
@@ -1042,22 +1245,58 @@ class Browser(QMainWindow):
     def current(self) -> Tab:
         return self.tabs.currentWidget()
 
+    def home_status(self):
+        tor = getattr(self, "tor", None)
+        if tor and tor.error:
+            tor_text = "Error"
+        elif tor and tor.ready:
+            tor_text = "Ready"
+        elif TOR_ENABLED:
+            tor_text = "Connecting"
+        else:
+            tor_text = "Off"
+        sandbox = getattr(self, "sandbox", None)
+        if sandbox:
+            sandbox_text = "On" if sandbox.active else "Error"
+        else:
+            sandbox_text = "Off"
+        return {
+            "tor": tor_text,
+            "https": "On" if HTTPS_ONLY else "Off",
+            "strict": "On" if STRICT_SECURITY else "Off",
+            "sandbox": sandbox_text,
+            "wipe": "On" if WIPE_ON_CLOSE else "Off",
+        }
+
+    def refresh_home_pages(self):
+        if not hasattr(self, "tabs"):
+            return
+        for index in range(self.tabs.count()):
+            tab = self.tabs.widget(index)
+            if getattr(tab, "_is_home", False):
+                tab.setHtml(home_html(self.home_status()))
+
     def new_tab(self, url=None, private=False):
         profile = self.private_profile if private else self.profile
         tab = Tab(profile, private=private)
+        if tab.hardening_errors:
+            self.status.setText(" ⚠ Security hardening warning: " + tab.hardening_errors[0])
         i = self.tabs.addTab(tab, HOME_TITLE)
         self.tabs.setCurrentIndex(i)
         tab.urlChanged.connect(lambda u, t=tab: self._url_changed(t, u))
         tab.titleChanged.connect(lambda t_, tb=tab: self._title_changed(tb, t_))
         tab.loadStarted.connect(lambda t=tab: self._loading(t))
         if url is None or (isinstance(url, QUrl) and url.toString().startswith("aegis://")):
-            tab.setHtml(home_html())
+            tab._is_home = True
+            tab.setHtml(home_html(self.home_status()))
         else:
+            tab._is_home = False
             self._load_tab(tab, url)
         self.addr.setFocus()
         return tab
 
     def _load_tab(self, tab, url):
+        tab._is_home = False
         if not isinstance(url, QUrl):
             url = QUrl(url)
         if is_dangerous(url):
@@ -1120,6 +1359,37 @@ class Browser(QMainWindow):
         self.translator_dlg.show()
         self.translator_dlg.raise_()
 
+    def open_updates(self):
+        if self._update_check_running:
+            return
+        self._update_check_running = True
+        self.status.setText(" Checking for updates…")
+
+        def work():
+            try:
+                result = check_for_updates(
+                    APP_VERSION, tor_enabled=TOR_ENABLED, tor_port=TOR_SOCKS_PORT,
+                    tor_ready=lambda: TOR_NETWORK_READY,
+                )
+            except Exception as exc:
+                result = {
+                    "current": APP_VERSION,
+                    "latest": None,
+                    "update_available": False,
+                    "error": str(exc),
+                }
+            self.update_result.emit(result)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_update_result(self, result):
+        self._update_check_running = False
+        self.status.setText(" Updates: check complete")
+        dialog = UpdateDialog(
+            result, parent=self, url_opener=lambda url: self.new_tab(QUrl(url)),
+        )
+        dialog.exec()
+
     def open_settings(self):
         dlg = SettingsDialog(self)
         if dlg.exec():
@@ -1131,11 +1401,12 @@ class Browser(QMainWindow):
                               "tor_protect": "1" if v["tor_protect"] else "0",
                               "wipe_on_close": "1" if v["wipe_on_close"] else "0"}
             cfg["tor"] = {"enabled": "1" if v["tor_enabled"] else "0",
-                          "socks_port": TOR_SOCKS_PORT}
+                          "socks_port": TOR_CONFIG_PORT}
             cfg["security"] = {"https_only": "1" if v["https_only"] else "0",
                                "strict_js": "1" if v["strict_js"] else "0",
                                "strict_mode": "1" if v["strict_mode"] else "0",
-                               "auto_blocklist": "1" if v["auto_blocklist"] else "0"}
+                               "auto_blocklist": "1" if v["auto_blocklist"] else "0",
+                               "blocklist_sha256": v["blocklist_sha256"]}
             cfg["performance"] = {"fast_mode": "1" if v["fast_mode"] else "0"}
             cfg["sandbox"] = {"enabled": "1" if v["sandbox_enabled"] else "0"}
             cfg["ai"] = {"provider": v["ai_provider"], "api_key": v["ai_key"],
@@ -1145,27 +1416,49 @@ class Browser(QMainWindow):
                 cfg.write(f)
             self.status.setText(" ⚙ Settings saved — restart Aegis to apply")
 
-    def update_blocklist(self):
-        self.status.setText(" ⏳ Downloading malicious/phishing site blocklist…")
+    def update_blocklist(self, automatic=False):
+        if automatic and not BLOCKLIST_SHA256:
+            self.status.setText(" ⚠ Automatic blocklist updates require a pinned SHA-256")
+            return
+        if not self._blocklist_update_lock.acquire(blocking=False):
+            self.status.setText(" ⚠ Blocklist update already in progress")
+            return
+        expected = BLOCKLIST_SHA256
+        verification = "pinned SHA-256" if expected else "unverified manual update"
+        self.status.setText(" ⏳ Downloading blocklist (%s)…" % verification)
 
         def work():
-            total = set()
-            for name, url in SOURCES:
+            try:
+                total = set()
+                errors = []
+                for name, url in SOURCES:
+                    try:
+                        total |= fetch_list(url, expected_sha256=expected)
+                    except Exception as exc:
+                        errors.append(str(exc))
+                if errors:
+                    # Keep the previous known-good list if any source fails.
+                    self.blocklist_updated.emit(" ⚠ " + errors[0])
+                    return
+                if not total:
+                    self.blocklist_updated.emit(" ⚠ Blocklist not downloaded — check your connection")
+                    return
                 try:
-                    total |= fetch_list(url)
-                except Exception:
-                    pass
-            if total:
-                with open(os.path.join(BASE, "blocklist.txt"), "w", encoding="utf-8") as f:
-                    f.write("# Aegis blocklist — automatically updated\n")
-                    for d in sorted(total):
-                        f.write(d + "\n")
-                load_blocklist()
+                    write_blocklist_atomic(os.path.join(BASE, "blocklist.txt"), total)
+                    load_blocklist()
+                except Exception as exc:
+                    self.blocklist_updated.emit(" ⚠ Could not save blocklist: %s" % exc)
+                    return
                 self.blocklist_updated.emit(" 🛡 Updated: %d dangerous domains" % len(DANGEROUS))
-            else:
-                self.blocklist_updated.emit(" ⚠ Blocklist not downloaded — check your internet connection or update blocklist.txt")
+            finally:
+                # Download, atomic replacement, and reload are one serialized operation.
+                self._blocklist_update_lock.release()
 
-        threading.Thread(target=work, daemon=True).start()
+        try:
+            threading.Thread(target=work, daemon=True).start()
+        except Exception:
+            self._blocklist_update_lock.release()
+            raise
 
     def _on_blocklist_updated(self, msg):
         self.status.setText(msg)
@@ -1182,30 +1475,39 @@ class Browser(QMainWindow):
 
 
 # ---------------- LIST DOWNLOAD ----------------
-def fetch_list(url: str, timeout=25) -> set:
-    if TOR_ENABLED:
-        cmd = ["curl", "-sS", "--socks5-hostname", "127.0.0.1:" + TOR_SOCKS_PORT,
-               "--max-time", str(timeout), url]
-        try:
-            result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    timeout=timeout + 5)
-        except FileNotFoundError:
-            raise RuntimeError("curl not found; blocklist updates through Tor are unavailable")
-        if result.returncode != 0:
-            raise RuntimeError(result.stderr.decode("utf-8", errors="replace"))
-        text = result.stdout.decode("utf-8", errors="replace")
-    else:
-        req = urllib.request.Request(url, headers={"User-Agent": "AegisBrowser/1.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            text = r.read().decode("utf-8", errors="replace")
+def verify_blocklist_bytes(raw, expected_sha256):
+    """Verify downloaded blocklist bytes against a pinned SHA-256 digest."""
+    expected = normalize_sha256(expected_sha256)
+    if not expected:
+        raise ValueError("A pinned SHA-256 is required")
+    actual = hashlib.sha256(raw).hexdigest()
+    if not hmac.compare_digest(actual, expected):
+        raise RuntimeError("Blocklist SHA-256 mismatch")
+    return actual
+
+
+def fetch_list(url: str, timeout=25, expected_sha256="") -> set:
+    if TOR_ENABLED and not TOR_NETWORK_READY:
+        raise RuntimeError("Tor is not ready; blocklist update blocked")
+    raw = fetch_https_bytes(
+        url, timeout=timeout, max_bytes=4 * 1024 * 1024,
+        tor_enabled=TOR_ENABLED, tor_port=TOR_SOCKS_PORT,
+        tor_ready=lambda: TOR_NETWORK_READY,
+    )
+    if expected_sha256:
+        verify_blocklist_bytes(raw, expected_sha256)
+    text = raw.decode("utf-8", errors="replace")
     return parse_list_text(text, allow_bare_urls="openphish.com" in url)
 
 
 def main():
     splash_test = bool(os.environ.get("AEGIS_SPLASH_TEST"))
+    choose_tor_port()
     configure_chromium_flags()
     app = QApplication(sys.argv)
     app.setApplicationName("Aegis")
+    app.setApplicationVersion(APP_VERSION)
+    apply_theme(app)
     icon_path = os.path.join(BASE, "aegis.ico")
     if os.path.isfile(icon_path):
         app.setWindowIcon(QIcon(icon_path))
@@ -1238,10 +1540,15 @@ def main():
             splash.hide()
         win.show()
     else:
+        # Preload the UI and local home page while Tor bootstraps. Web traffic
+        # remains proxied and fails closed until Tor is ready.
+        win.show()
+
         def show_browser(_message):
             if splash:
                 splash.hide()
             win.show()
+            win.raise_()
 
         win.tor_ready.connect(show_browser)
         win.start_tor()

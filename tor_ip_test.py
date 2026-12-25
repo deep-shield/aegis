@@ -17,6 +17,7 @@ def main_test():
     if os.environ.get("AEGIS_FLAGS_OVERRIDE"):
         os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = os.environ["AEGIS_FLAGS_OVERRIDE"]
     else:
+        main.choose_tor_port()
         main.configure_chromium_flags()
     if os.environ.get("AEGIS_DISABLE_GPU"):
         os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] += " --disable-gpu"

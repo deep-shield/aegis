@@ -4,6 +4,7 @@ __pycache__/
 build/
 dist/
 tor-data/
+tor-data-*/
 tor-download/
 tor/
 cache/
